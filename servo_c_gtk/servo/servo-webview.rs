@@ -589,6 +589,31 @@ thread_local! {
     /// [`servo_webview_set_data_directory`]. Read once, when
     /// [`SHARED_SERVO`] is built; `None` keeps everything in memory.
     static DATA_DIRECTORY: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+
+    /// Finished [`servo_webview_evaluate_script`] results waiting to be handed
+    /// to their C callbacks, which [`servo_webview_spin`] does once Servo's
+    /// event loop has returned.
+    ///
+    /// Servo calls an evaluation's result closure from `finish_evaluation`
+    /// while it holds `javascript_evaluator.borrow_mut()`. A C callback that
+    /// evaluates the next script right away -- a .NET `await` continues inline
+    /// in it -- would borrow the evaluator a second time; that panics with
+    /// `BorrowMutError`, and across `extern "C"` the panic aborts the host.
+    static SCRIPT_RESULTS: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Hand the finished script results to their callbacks. Runs outside Servo's
+/// event loop, so a callback may evaluate the next script. Results finished by
+/// a callback's own work wait for the next spin.
+fn deliver_script_results() {
+    // `try_with`: during exit the thread-locals are already destroyed when
+    // servo_gtk's atexit handler shuts Servo down; results are dropped then.
+    let results = SCRIPT_RESULTS
+        .try_with(|queue| std::mem::take(&mut *queue.borrow_mut()))
+        .unwrap_or_default();
+    for deliver in results {
+        deliver();
+    }
 }
 
 /// The process-wide Servo instance, built on first use. See [`SHARED_SERVO`].
@@ -1612,6 +1637,7 @@ pub unsafe extern "C" fn servo_webview_spin(webview: *mut ServoWebViewHandle) {
     if let Some(handle) = unsafe { as_handle(webview) } {
         handle.servo.spin_event_loop();
     }
+    deliver_script_results();
 }
 
 /// Return the currently loaded URL as a newly-allocated UTF-8 C string, or NULL
@@ -1713,7 +1739,8 @@ fn javascript_error_message(error: &JavaScriptEvaluationError) -> String {
 /// Evaluate `script` as JavaScript in the webview's top-level browsing context.
 ///
 /// Evaluation is asynchronous: `callback` is invoked exactly once, later, from
-/// inside a [`servo_webview_spin`] call on the same thread. On success it
+/// a [`servo_webview_spin`] call on the same thread, after Servo's event loop
+/// has returned -- so the callback may evaluate the next script. On success it
 /// receives the return value serialized as a JSON string; on failure it
 /// receives an error message. `user_data` is passed back verbatim. A NULL
 /// `callback` is a no-op.
@@ -1755,28 +1782,40 @@ pub unsafe extern "C" fn servo_webview_evaluate_script(
     // `evaluate_javascript` converts the &str to an owned String synchronously
     // (before returning), so the borrow does not need to outlive this call. The
     // result closure is 'static and captures only the C function pointer and the
-    // opaque user_data; it fires from a later spin_event_loop() on this thread.
-    handle.webview.evaluate_javascript(script, move |result| {
-        match result {
-            Ok(value) => {
-                let json = serde_json::to_string(&jsvalue_to_json(&value))
-                    .unwrap_or_else(|_| "null".to_string());
-                match CString::new(json) {
-                    Ok(json) => callback(json.as_ptr(), ptr::null(), user_data),
-                    Err(_) => {
-                        // A NUL byte in the JSON (only possible inside a string
-                        // value) can't be passed as a C string; report it.
-                        let error =
-                            CString::new("result contained an interior NUL byte").unwrap();
-                        callback(ptr::null(), error.as_ptr(), user_data);
-                    }
+    // opaque user_data. Servo runs it from a later spin_event_loop() on this
+    // thread while it still holds the evaluator, so it only queues the result;
+    // servo_webview_spin delivers it (see SCRIPT_RESULTS).
+    let evaluated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle.webview.evaluate_javascript(script, move |result| {
+            let message = match result {
+                Ok(value) => {
+                    let json = serde_json::to_string(&jsvalue_to_json(&value))
+                        .unwrap_or_else(|_| "null".to_string());
+                    // A NUL byte in the JSON (only possible inside a string
+                    // value) can't be passed as a C string; report it.
+                    CString::new(json).map_err(|_| {
+                        CString::new("result contained an interior NUL byte").unwrap()
+                    })
                 }
-            }
-            Err(err) => {
-                let error = CString::new(javascript_error_message(&err))
-                    .unwrap_or_else(|_| CString::new("JavaScript evaluation failed").unwrap());
-                callback(ptr::null(), error.as_ptr(), user_data);
-            }
-        }
-    });
+                Err(err) => Err(CString::new(javascript_error_message(&err))
+                    .unwrap_or_else(|_| CString::new("JavaScript evaluation failed").unwrap())),
+            };
+            // Dropped undelivered only while the process exits (see
+            // deliver_script_results).
+            let _ = SCRIPT_RESULTS.try_with(|queue| {
+                queue.borrow_mut().push(Box::new(move || match message {
+                    Ok(json) => callback(json.as_ptr(), ptr::null(), user_data),
+                    Err(error) => callback(ptr::null(), error.as_ptr(), user_data),
+                }))
+            });
+        });
+    }));
+
+    // Defence in depth: a panic inside Servo must not unwind across `extern
+    // "C"`, which aborts the host. The panic hook has logged it; report it as
+    // this evaluation's failure instead. The closure was dropped unrun.
+    if evaluated.is_err() {
+        let error = CString::new("internal Servo error while starting the evaluation").unwrap();
+        callback(ptr::null(), error.as_ptr(), user_data);
+    }
 }
