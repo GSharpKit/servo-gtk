@@ -293,7 +293,10 @@ gboolean servo_gtk_init(const gchar *data_dir);
  * Undoes one servo_gtk_init(). The last one shuts Servo down, which writes the
  * cookies to the data directory -- or, if web views still exist, the last of
  * them to be freed does. Destroy every web view first: a Servo still running
- * when the process exits crashes it.
+ * when the process exits crashes it. On Linux and macOS a host that never
+ * releases Servo is covered: when the process exits, the web views' Servo
+ * webviews are freed and Servo is shut down before that can happen. On
+ * Windows the host must release it.
  *
  * No web view can be created after Servo has shut down.
  */

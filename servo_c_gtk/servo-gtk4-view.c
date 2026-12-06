@@ -4,6 +4,7 @@
 
 #include <gdk/gdkkeysyms.h>
 #include <math.h>
+#include <stdlib.h>
 
 /*
  * Printing has two backends, because the platforms differ fundamentally in
@@ -102,6 +103,12 @@ struct _ServoGtkWebViewPrivate {
 
 G_DEFINE_TYPE_WITH_CODE(ServoGtkWebView, servo_gtk_web_view, GTK_TYPE_WIDGET,
                         G_IMPLEMENT_INTERFACE(GTK_TYPE_SCROLLABLE, NULL))
+
+/*
+ * Every web view not yet finalized, so that servo_gtk_shutdown_at_exit() can
+ * free the Servo webviews a host left alive. Main thread only, like GTK.
+ */
+static GSList *servo_gtk_live_views = NULL;
 
 /*
  * Report the scroll geometry of whatever the page actually scrolls, as
@@ -835,6 +842,7 @@ servo_gtk_web_view_finalize(GObject *object)
 {
     ServoGtkWebView *self = SERVO_GTK_WEB_VIEW(object);
 
+    servo_gtk_live_views = g_slist_remove(servo_gtk_live_views, self);
     g_clear_pointer(&self->uri, g_free);
     g_clear_pointer(&self->priv, g_free);
 
@@ -1647,6 +1655,7 @@ servo_gtk_web_view_init(ServoGtkWebView *self)
                                    G_ACTION_GROUP(self->priv->context_actions));
 
     self->tick_id = gtk_widget_add_tick_callback(widget, servo_gtk_web_view_tick, NULL, NULL);
+    servo_gtk_live_views = g_slist_prepend(servo_gtk_live_views, self);
 }
 
 ServoGtkWebView *
@@ -1893,6 +1902,51 @@ servo_gtk_web_view_print_done(ServoGtkWebView             *self,
     g_idle_add(servo_gtk_web_view_deliver_print_result, closure);
 }
 
+/*
+ * The thread of the first servo_gtk_init(): Servo lives on it (its shared
+ * instance is a thread-local), so only that thread may shut it down.
+ */
+static GThread *servo_gtk_thread = NULL;
+
+#if !defined(G_OS_WIN32)
+/*
+ * atexit() handler: shut Servo down if the host did not, i.e. exits with
+ * servo_gtk_init() calls not released or web views not destroyed. A Servo still
+ * running when exit() runs the C++ static destructors crashes the process
+ * there (SpiderMonkey's ~MutexImpl aborts on a mutex its helper threads hold);
+ * an embedder that keeps Servo for the whole session -- it cannot be started
+ * again once released -- would crash on every quit.
+ *
+ * Registered at the first servo_gtk_init(), which is after Servo's library
+ * registered its static destructors, so it runs before them. Freeing the
+ * webviews and releasing the holds lets the last one shut Servo down cleanly,
+ * as servo_gtk_release() would. Nothing happens when exit() is called on
+ * another thread than Servo's. Not on Windows: there an atexit() handler of a
+ * DLL runs under the loader lock, where Servo's shutdown, which waits for its
+ * threads, would deadlock.
+ */
+static void
+servo_gtk_shutdown_at_exit(void)
+{
+    if (servo_gtk_thread != g_thread_self()) {
+        return;
+    }
+
+    for (GSList *l = servo_gtk_live_views; l != NULL; l = l->next) {
+        ServoGtkWebView *view = l->data;
+
+        if (view->servo != NULL) {
+            servo_webview_free(view->servo);
+            view->servo = NULL;
+        }
+    }
+
+    while (servo_gtk_init_count > 0) {
+        servo_gtk_release();
+    }
+}
+#endif
+
 gboolean
 servo_gtk_init(const gchar *data_dir)
 {
@@ -1909,6 +1963,13 @@ servo_gtk_init(const gchar *data_dir)
 
     if (!servo_webview_hold_engine()) {
         return FALSE;
+    }
+
+    if (servo_gtk_thread == NULL) {
+        servo_gtk_thread = g_thread_self();
+#if !defined(G_OS_WIN32)
+        atexit(servo_gtk_shutdown_at_exit);
+#endif
     }
 
     servo_gtk_init_count++;
