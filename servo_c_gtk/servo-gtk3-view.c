@@ -809,6 +809,20 @@ servo_gtk_web_view_on_permission_request(ServoPermissionRequest *engine_request,
     g_object_unref(request);
 }
 
+/*
+ * ServoConsoleMessageCallback, only with SERVO_GTK_CONSOLE set: print the
+ * page's console.* output to stderr, for diagnosing pages. Opt-in because
+ * pages may log personal data; it stays in the terminal.
+ */
+static void
+servo_gtk_web_view_on_console_message(uint32_t level, const char *message, gpointer user_data)
+{
+    static const char *const names[] = { "log", "debug", "info", "warn", "error", "trace", "dir", "table" };
+
+    (void) user_data;
+    g_printerr("[console.%s] %s\n", level < G_N_ELEMENTS(names) ? names[level] : "?", message);
+}
+
 /* Pump Servo's event loop once per frame clock tick. */
 static gboolean
 servo_gtk_web_view_tick(GtkWidget     *widget,
@@ -1395,6 +1409,10 @@ servo_gtk_web_view_create_idle(gpointer user_data)
             self->servo, servo_gtk_web_view_on_file_picker, self);
         servo_webview_set_permission_request_callback(
             self->servo, servo_gtk_web_view_on_permission_request, self);
+        if (g_getenv("SERVO_GTK_CONSOLE") != NULL) {
+            servo_webview_set_console_message_callback(
+                self->servo, servo_gtk_web_view_on_console_message, self);
+        }
         /* A new web view starts out loading its first page, so Servo never
          * reports that STARTED as a change; report it from here. */
         if (servo_webview_get_load_status(self->servo) == SERVO_LOAD_STATUS_STARTED ||
