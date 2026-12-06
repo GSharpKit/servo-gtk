@@ -2,6 +2,10 @@
 // Created by mkj on 23.06.2026.
 //
 #include <gtk/gtk.h>
+#include <glib/gstdio.h>
+#ifndef G_OS_WIN32
+#include <unistd.h>
+#endif
 
 #include "servo-gtk4-view.h"
 #include "servo-gtk-pdf-server.h"
@@ -869,11 +873,61 @@ activate(GtkApplication *app, gpointer user_data)
     gtk_window_present(GTK_WINDOW(window));
 }
 
+/*
+ * Where the demos keep cookies (and the rest of Servo's data) across runs: a
+ * directory below the temp dir, shared by the GTK3 and GTK4 demo, unless
+ * $SERVO_GTK_DATA_DIR names one. SERVO_GTK_DATA_DIR="" keeps everything in
+ * memory. Returns NULL for in-memory; free the result with g_free().
+ *
+ * The directory also holds auth_cache.json, HTTP passwords in plain text. On
+ * Unix the temp dir is shared by every user, so the name carries the user
+ * name, the directory is created 0700, and one that is not a real directory
+ * owned by this user and closed to others -- e.g. planted by someone else --
+ * is refused rather than used. Windows' temp dir is per user already.
+ */
+static gchar *
+demo_data_dir(void)
+{
+    const gchar *env = g_getenv("SERVO_GTK_DATA_DIR");
+    gchar       *name;
+    gchar       *dir;
+
+    if (env != NULL) {
+        return *env != '\0' ? g_strdup(env) : NULL;
+    }
+
+    name = g_strdup_printf("servo-gtk-demo-%s", g_get_user_name());
+    dir = g_build_filename(g_get_tmp_dir(), name, NULL);
+    g_free(name);
+
+    if (g_mkdir_with_parents(dir, 0700) != 0) {
+        g_printerr("Cannot create %s; cookies are not kept.\n", dir);
+        g_free(dir);
+        return NULL;
+    }
+
+#ifndef G_OS_WIN32
+    {
+        GStatBuf st;
+
+        if (g_lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) ||
+            st.st_uid != getuid() || (st.st_mode & 077) != 0) {
+            g_printerr("%s is not a private directory of this user; "
+                       "cookies are not kept.\n", dir);
+            g_free(dir);
+            return NULL;
+        }
+    }
+#endif
+
+    return dir;
+}
+
 int
 main(int argc, char **argv)
 {
     GtkApplication *app;
-    const gchar *data_dir;
+    gchar *data_dir;
     int status;
 
 #ifdef G_OS_WIN32
@@ -897,18 +951,17 @@ main(int argc, char **argv)
 
     /*
      * Servo has to be initialized before the first web view exists. Cookies
-     * are kept across runs in $SERVO_GTK_DATA_DIR, if it is set; without it
-     * they only last as long as the process.
+     * are kept across runs in demo_data_dir(); Servo reads the directory only
+     * here, so it can be freed right after.
      */
-    data_dir = g_getenv("SERVO_GTK_DATA_DIR");
-    if (data_dir != NULL && *data_dir == '\0') {
-        data_dir = NULL;
-    }
+    data_dir = demo_data_dir();
     if (!servo_gtk_init(data_dir)) {
-        g_printerr("Could not initialize Servo (SERVO_GTK_DATA_DIR=%s)\n",
-                   data_dir != NULL ? data_dir : "unset");
+        g_printerr("Could not initialize Servo (data directory %s)\n",
+                   data_dir != NULL ? data_dir : "none");
+        g_free(data_dir);
         return 1;
     }
+    g_free(data_dir);
 
     app = gtk_application_new(
         "org.example.ServoGtk4Demo",
