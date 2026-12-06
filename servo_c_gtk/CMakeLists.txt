@@ -102,8 +102,11 @@ endif()
 # They must be listed too: editing one changes the cdylib, but Cargo is invoked
 # through a custom command, so without a declared dependency Ninja reports
 # "no work to do" and silently keeps the stale library.
+# servo/*.js are compiled in with include_str! (the AudioWorklet shim), so they
+# are sources of the cdylib as much as the .rs files.
 file(GLOB_RECURSE SERVO_SOURCES CONFIGURE_DEPENDS
         ${CMAKE_CURRENT_SOURCE_DIR}/servo/*.rs
+        ${CMAKE_CURRENT_SOURCE_DIR}/servo/*.js
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/*.rs
 )
 
