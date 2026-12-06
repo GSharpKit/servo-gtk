@@ -381,6 +381,27 @@ void servo_audio_input_set_provider(const char                   *label,
                                     ServoAudioInputActiveCallback callback,
                                     void                         *user_data);
 
+/*
+ * Decoder for pages' AudioContext.decodeAudioData(), process-wide. Without
+ * one, decoding fails. The callback runs on an engine worker thread with the
+ * whole file in `data`; decode before returning: report the channel count
+ * (servo_audio_decode_ready), then interleaved float frames at `sample_rate`
+ * (servo_audio_decode_push), or a failure (servo_audio_decode_fail). `job`
+ * is only valid during the call.
+ */
+typedef struct ServoAudioDecode ServoAudioDecode;
+
+typedef void (*ServoAudioDecoderCallback)(const uint8_t    *data,
+                                          size_t            len,
+                                          uint32_t          sample_rate,
+                                          ServoAudioDecode *job,
+                                          void             *user_data);
+
+void servo_audio_set_decoder(ServoAudioDecoderCallback callback, void *user_data);
+void servo_audio_decode_ready(ServoAudioDecode *job, uint32_t channels);
+void servo_audio_decode_push(ServoAudioDecode *job, const float *samples, size_t frames);
+void servo_audio_decode_fail(ServoAudioDecode *job, const char *message);
+
 /* Hand captured audio to the pages reading it: `n_frames` frames of
  * `channels` interleaved floats (-1.0 to 1.0) at `sample_rate` Hz, mixed down
  * to mono and resampled per AudioContext. Dropped while nobody reads. Any

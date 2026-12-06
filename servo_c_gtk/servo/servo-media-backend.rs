@@ -40,11 +40,13 @@ use servo_base::generic_channel::GenericCallback;
 use servo_media::{Backend, ServoMedia, SupportsMediaType};
 use servo_media_audio::block::{Block, Chunk, FRAMES_PER_BLOCK_USIZE};
 use servo_media_audio::context::{AudioContext, AudioContextOptions};
-use servo_media_audio::decoder::AudioDecoder;
+use servo_media_audio::decoder::{
+    AudioDecoder, AudioDecoderCallbacks, AudioDecoderError, AudioDecoderOptions,
+};
 use servo_media_audio::render_thread::{AudioRenderThreadMsg, SinkEosCallback};
 use servo_media_audio::sink::{AudioSink, AudioSinkError};
 use servo_media_audio::{AudioBackend, AudioStreamReader};
-use servo_media_dummy::{DummyAudioDecoder, DummyBackend};
+use servo_media_dummy::DummyBackend;
 use servo_media_player::context::PlayerGLContext;
 use servo_media_player::{Player, PlayerEvent, StreamType, audio, video};
 use servo_media_streams::capture::MediaTrackConstraintSet;
@@ -170,9 +172,9 @@ impl Backend for HostMediaBackend {
 impl AudioBackend for HostMediaBackend {
     type Sink = ClockSink;
 
-    /// `decodeAudioData` stays unsupported, as with the dummy.
+    /// `decodeAudioData`: decoded by the host, see [`servo_audio_set_decoder`].
     fn make_decoder() -> Box<dyn AudioDecoder> {
-        Box::new(DummyAudioDecoder)
+        Box::new(HostDecoder)
     }
 
     fn make_sink() -> Result<Self::Sink, AudioSinkError> {
@@ -815,6 +817,161 @@ pub(crate) fn set_track_state(id: &str, stopped: bool, enabled: bool) {
     if stopped && !was_stopped {
         notify_activity();
     }
+}
+
+// ==========================================================================
+// decodeAudioData
+// ==========================================================================
+
+/// Decodes a page's `decodeAudioData()` (an uploaded recording, a sound) on
+/// servo-media's decoder thread by handing the bytes to the host's decoder.
+/// The dummy's decoder never answered at all, so the page's promise hung
+/// forever; without a host decoder this one at least fails at once.
+struct HostDecoder;
+
+/// What the host's decoder reported for one `decodeAudioData()` call.
+pub struct ServoAudioDecode {
+    callbacks: AudioDecoderCallbacks,
+    channels: Option<usize>,
+    error: Option<String>,
+}
+
+/// Decode `len` bytes at `data` -- a whole file, any format the host can
+/// read -- to `sample_rate` Hz. Called on an engine worker thread; decode
+/// before returning: report the channel count with
+/// [`servo_audio_decode_ready`], the samples with [`servo_audio_decode_push`],
+/// or a failure with [`servo_audio_decode_fail`]. `job` is only valid during
+/// the call.
+pub type ServoAudioDecoderCallback = extern "C" fn(
+    data: *const u8,
+    len: usize,
+    sample_rate: u32,
+    job: *mut ServoAudioDecode,
+    user_data: *mut c_void,
+);
+
+struct Decoder {
+    callback: ServoAudioDecoderCallback,
+    user_data: *mut c_void,
+}
+
+// As for the microphone provider: the host promises the callback may run on
+// any thread.
+unsafe impl Send for Decoder {}
+
+static DECODER: Mutex<Option<Decoder>> = Mutex::new(None);
+
+impl AudioDecoder for HostDecoder {
+    fn decode(
+        &self,
+        data: Vec<u8>,
+        callbacks: AudioDecoderCallbacks,
+        options: Option<AudioDecoderOptions>,
+    ) {
+        let decoder = DECODER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|decoder| (decoder.callback, decoder.user_data));
+        let Some((callback, user_data)) = decoder else {
+            return callbacks.error(AudioDecoderError::Backend(
+                "no audio decoder is available".to_owned(),
+            ));
+        };
+        let sample_rate = options.unwrap_or_default().sample_rate.round().max(1.) as u32;
+        let mut job = ServoAudioDecode {
+            callbacks,
+            channels: None,
+            error: None,
+        };
+        callback(data.as_ptr(), data.len(), sample_rate, &mut job, user_data);
+        match (job.error.take(), job.channels) {
+            (Some(error), _) => job.callbacks.error(AudioDecoderError::Backend(error)),
+            (None, None) => job.callbacks.error(AudioDecoderError::InvalidMediaFormat),
+            (None, Some(_)) => job.callbacks.eos(),
+        }
+    }
+}
+
+/// Register the host's decoder for `decodeAudioData()`, or remove it with a
+/// NULL `callback` (decoding then fails). Process-wide, like the microphone.
+///
+/// # Safety
+/// `user_data` is handed back to `callback`, from any thread; its lifetime is
+/// the caller's responsibility.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_audio_set_decoder(
+    callback: Option<ServoAudioDecoderCallback>,
+    user_data: *mut c_void,
+) {
+    *DECODER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        callback.map(|callback| Decoder { callback, user_data });
+}
+
+/// The decoded audio has `channels` channels. Call once, before any
+/// [`servo_audio_decode_push`].
+///
+/// # Safety
+/// `job` must be the job of a running decoder callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_audio_decode_ready(job: *mut ServoAudioDecode, channels: u32) {
+    let Some(job) = (unsafe { job.as_mut() }) else {
+        return;
+    };
+    if job.channels.is_some() || channels == 0 || channels > 32 {
+        return;
+    }
+    job.channels = Some(channels as usize);
+    job.callbacks.ready(channels);
+}
+
+/// Hand over `frames` frames of interleaved 32-bit float samples, as many
+/// channels as announced, at the requested rate. In order; any number of
+/// calls.
+///
+/// # Safety
+/// `job` must be the job of a running decoder callback. `samples` must point
+/// to `frames * channels` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_audio_decode_push(
+    job: *mut ServoAudioDecode,
+    samples: *const f32,
+    frames: usize,
+) {
+    let Some(job) = (unsafe { job.as_mut() }) else {
+        return;
+    };
+    let Some(channels) = job.channels else {
+        return;
+    };
+    if samples.is_null() || frames == 0 || job.error.is_some() {
+        return;
+    }
+    let Some(len) = frames.checked_mul(channels) else {
+        return;
+    };
+    let interleaved = unsafe { std::slice::from_raw_parts(samples, len) };
+    for channel in 0..channels {
+        let data: Vec<f32> = interleaved.iter().skip(channel).step_by(channels).copied().collect();
+        // servo-media identifies a channel by its position bit.
+        job.callbacks.progress(Box::new(data), 1 << channel);
+    }
+}
+
+/// Decoding failed: `message` (UTF-8) says why. The page's promise rejects.
+///
+/// # Safety
+/// `job` must be the job of a running decoder callback; `message` NULL or a
+/// NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_audio_decode_fail(job: *mut ServoAudioDecode, message: *const c_char) {
+    let Some(job) = (unsafe { job.as_mut() }) else {
+        return;
+    };
+    let message = (!message.is_null())
+        .then(|| unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "decoding failed".to_owned());
+    job.error.get_or_insert(message);
 }
 
 // ==========================================================================

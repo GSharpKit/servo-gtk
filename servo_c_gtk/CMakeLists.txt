@@ -600,7 +600,7 @@ add_servo_gtk_library(
         GTK_PKG     gtk+-3.0
         GIR_INCLUDE Gtk-3.0
         SOURCES     servo-gtk3-view.c servo-gtk-pdf-server.c servo-gtk-permission-request.c
-                    servo-gtk-microphone.c
+                    servo-gtk-microphone.c servo-gtk-audio-decoder.c
         HEADERS     servo-gtk3-view.h servo-gtk-pdf-server.h servo-gtk-permission-request.h
 )
 
@@ -611,7 +611,7 @@ add_servo_gtk_library(
         GTK_PKG     gtk4
         GIR_INCLUDE Gtk-4.0
         SOURCES     servo-gtk4-view.c servo-gtk-pdf-server.c servo-gtk-permission-request.c
-                    servo-gtk-microphone.c
+                    servo-gtk-microphone.c servo-gtk-audio-decoder.c
         HEADERS     servo-gtk4-view.h servo-gtk-pdf-server.h servo-gtk-permission-request.h
 )
 
