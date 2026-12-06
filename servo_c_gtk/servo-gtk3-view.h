@@ -26,6 +26,8 @@
 
 #include <gtk/gtk.h>
 
+#include "servo-gtk-permission-request.h"
+
 G_BEGIN_DECLS
 
 /* Opaque Servo webview handle, defined by the Rust FFI (libservoshell/servo-webview.h). */

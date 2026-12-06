@@ -306,6 +306,50 @@ void servo_file_picker_submit(ServoFilePicker    *picker,
 void servo_file_picker_dismiss(ServoFilePicker *picker);
 
 /*
+ * Permission prompts. A page feature that needs consent -- the microphone or
+ * camera for getUserMedia(), geolocation, notifications -- asks through an
+ * opaque ServoPermissionRequest. The host owns it until it calls exactly one
+ * of servo_permission_request_allow() or servo_permission_request_deny();
+ * that may happen later, after a dialog. Servo remembers the answer for the
+ * page until it is reloaded. Without a callback every request is denied.
+ */
+typedef struct ServoPermissionRequest ServoPermissionRequest;
+
+/* Features; servo_permission_request_get_feature(). Part of the ABI. */
+enum {
+    SERVO_PERMISSION_GEOLOCATION        = 0,
+    SERVO_PERMISSION_NOTIFICATIONS      = 1,
+    SERVO_PERMISSION_PUSH               = 2,
+    SERVO_PERMISSION_MIDI               = 3,
+    SERVO_PERMISSION_CAMERA             = 4,
+    SERVO_PERMISSION_MICROPHONE         = 5,
+    SERVO_PERMISSION_SPEAKER            = 6,
+    SERVO_PERMISSION_DEVICE_INFO        = 7,
+    SERVO_PERMISSION_BACKGROUND_SYNC    = 8,
+    SERVO_PERMISSION_BLUETOOTH          = 9,
+    SERVO_PERMISSION_PERSISTENT_STORAGE = 10,
+    SERVO_PERMISSION_SCREEN_WAKE_LOCK   = 11,
+    SERVO_PERMISSION_GAMEPAD            = 12
+};
+
+typedef void (*ServoPermissionRequestCallback)(ServoPermissionRequest *request,
+                                               void                   *user_data);
+
+void servo_webview_set_permission_request_callback(ServoWebViewHandle            *webview,
+                                                   ServoPermissionRequestCallback callback,
+                                                   void                          *user_data);
+
+/* The SERVO_PERMISSION_* feature asked for. */
+uint32_t    servo_permission_request_get_feature(const ServoPermissionRequest *request);
+/* The asking page's URL (UTF-8), or NULL; valid until answered. Show the
+ * user its origin: that is who gets the permission. */
+const char *servo_permission_request_get_url(const ServoPermissionRequest *request);
+
+/* Answer the request. Either frees it. */
+void servo_permission_request_allow(ServoPermissionRequest *request);
+void servo_permission_request_deny(ServoPermissionRequest *request);
+
+/*
  * Microphone. Process-wide, like Servo itself: one input shared by every web
  * view. Without a provider pages get no microphone. With one,
  * getUserMedia({audio: true}) gives them an audio track carrying what the

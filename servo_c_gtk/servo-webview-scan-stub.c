@@ -178,6 +178,19 @@ void servo_file_picker_submit(ServoFilePicker *picker, const char *const *paths,
 
 void servo_file_picker_dismiss(ServoFilePicker *picker) { (void) picker; }
 
+void
+servo_webview_set_permission_request_callback(ServoWebViewHandle            *webview,
+                                              ServoPermissionRequestCallback callback,
+                                              void                          *user_data)
+{
+    (void) webview; (void) callback; (void) user_data;
+}
+
+uint32_t servo_permission_request_get_feature(const ServoPermissionRequest *request) { (void) request; return UINT32_MAX; }
+const char *servo_permission_request_get_url(const ServoPermissionRequest *request) { (void) request; return NULL; }
+void servo_permission_request_allow(ServoPermissionRequest *request) { (void) request; }
+void servo_permission_request_deny(ServoPermissionRequest *request) { (void) request; }
+
 uint32_t servo_webview_get_load_status(ServoWebViewHandle *webview)
 {
     (void) webview;

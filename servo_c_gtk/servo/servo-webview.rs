@@ -80,6 +80,13 @@ mod file_picker;
 
 use file_picker::ServoFilePicker;
 
+/// The permission prompts Servo asks the embedder to answer, handed to C as
+/// an opaque handle.
+#[path = "servo-permission-request.rs"]
+mod permission_request;
+
+use permission_request::ServoPermissionRequest;
+
 /// Our servo-media backend: a running Web Audio clock and a microphone the
 /// host feeds. See the module docs.
 #[path = "servo-media-backend.rs"]
@@ -157,6 +164,13 @@ pub type ServoContextMenuCallback = extern "C" fn(
 /// still required and simply has no effect.
 pub type ServoContextMenuHiddenCallback = extern "C" fn(user_data: *mut c_void);
 
+/// Called when the page asks for a permission (microphone, camera,
+/// geolocation, ...). The host owns `request` and must finish it with exactly
+/// one of `servo_permission_request_allow` or `servo_permission_request_deny`,
+/// now or later.
+pub type ServoPermissionRequestCallback =
+    extern "C" fn(request: *mut ServoPermissionRequest, user_data: *mut c_void);
+
 /// Called when the page wants files chosen (an `<input type="file">` was
 /// activated). The host owns `picker` and must finish it with exactly one of
 /// `servo_file_picker_submit` or `servo_file_picker_dismiss`, now or later.
@@ -218,6 +232,11 @@ struct ContextMenuCallbacks {
     user_data: *mut c_void,
 }
 
+struct PermissionRequestCallback {
+    func: ServoPermissionRequestCallback,
+    user_data: *mut c_void,
+}
+
 struct FilePickerCallback {
     func: ServoFilePickerCallback,
     user_data: *mut c_void,
@@ -253,6 +272,7 @@ struct EmbedderDelegate {
     context_menu_id: Cell<Option<EmbedderControlId>>,
     console_callback: RefCell<Option<ConsoleCallback>>,
     file_picker_callback: RefCell<Option<FilePickerCallback>>,
+    permission_callback: RefCell<Option<PermissionRequestCallback>>,
     /// Set once the top-level browsing context exists, see
     /// [`EmbedderDelegate::load_when_ready`].
     browsing_context_ready: Cell<bool>,
@@ -287,6 +307,7 @@ impl EmbedderDelegate {
             context_menu_id: Cell::new(None),
             console_callback: RefCell::new(None),
             file_picker_callback: RefCell::new(None),
+            permission_callback: RefCell::new(None),
             browsing_context_ready: Cell::new(false),
             pending_load: RefCell::new(None),
             has_presented: Cell::new(false),
@@ -498,6 +519,22 @@ impl WebViewDelegate for EmbedderDelegate {
             area.height(),
             user_data,
         );
+    }
+
+    /// Hand the request to the host. Without a callback it is dropped, which
+    /// Servo answers with a denial -- as before.
+    fn request_permission(&self, webview: WebView, request: servo::PermissionRequest) {
+        let Some((func, user_data)) = self
+            .permission_callback
+            .borrow()
+            .as_ref()
+            .map(|c| (c.func, c.user_data))
+        else {
+            return request.deny();
+        };
+        let url = webview.url().map(|url| url.to_string());
+        let request = Box::into_raw(Box::new(ServoPermissionRequest::new(request, url.as_deref())));
+        func(request, user_data);
     }
 
     fn hide_embedder_control(&self, _webview: WebView, control_id: EmbedderControlId) {
@@ -1327,6 +1364,26 @@ pub unsafe extern "C" fn servo_webview_set_navigation_request_callback(
     };
     *handle.delegate.navigation_callback.borrow_mut() =
         callback.map(|func| NavigationCallback { func, user_data });
+}
+
+/// Register the permission-request callback, invoked when the page asks for
+/// a permission. Pass a NULL `callback` to clear it; requests are then
+/// denied unseen.
+///
+/// # Safety
+/// `webview` must be a valid handle. `user_data` is stored verbatim and handed
+/// back to the callback; its lifetime is the caller's responsibility.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_webview_set_permission_request_callback(
+    webview: *mut ServoWebViewHandle,
+    callback: Option<ServoPermissionRequestCallback>,
+    user_data: *mut c_void,
+) {
+    let Some(handle) = (unsafe { as_handle(webview) }) else {
+        return;
+    };
+    *handle.delegate.permission_callback.borrow_mut() =
+        callback.map(|func| PermissionRequestCallback { func, user_data });
 }
 
 /// Register the file-picker callback, invoked when the page wants files

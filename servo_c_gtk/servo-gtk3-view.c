@@ -1,6 +1,7 @@
 #include "servo-gtk3-view.h"
 
 #include "servo-webview.h"
+#include "servo-gtk-permission-request-private.h"
 
 #include <gdk/gdkkeysyms.h>
 #include <math.h>
@@ -51,6 +52,7 @@ enum {
     LOAD_CHANGED,
     DECIDE_NAVIGATION,
     CONTEXT_MENU,
+    PERMISSION_REQUEST,
     N_SIGNALS
 };
 
@@ -704,6 +706,108 @@ servo_gtk_web_view_on_file_picker(ServoFilePicker *picker, gpointer user_data)
     gtk_native_dialog_show(GTK_NATIVE_DIALOG(chooser));
 }
 
+/*
+ * What the default dialog says a permission is for, or NULL for permissions
+ * it does not ask about (those are denied, as before).
+ */
+static const gchar *
+servo_gtk_web_view_permission_purpose(ServoGtkPermission permission)
+{
+    switch (permission) {
+    case SERVO_GTK_PERMISSION_MICROPHONE: return "use your microphone";
+    case SERVO_GTK_PERMISSION_CAMERA:     return "use your camera";
+    default:                              return NULL;
+    }
+}
+
+/* "host" of `uri` (with a port if it has one), for the dialog. */
+static gchar *
+servo_gtk_web_view_origin_label(const gchar *uri)
+{
+    GUri  *parsed = uri != NULL ? g_uri_parse(uri, G_URI_FLAGS_NONE, NULL) : NULL;
+    gchar *label = NULL;
+
+    if (parsed != NULL && g_uri_get_host(parsed) != NULL) {
+        label = g_uri_get_port(parsed) > 0
+                    ? g_strdup_printf("%s:%d", g_uri_get_host(parsed), g_uri_get_port(parsed))
+                    : g_strdup(g_uri_get_host(parsed));
+    }
+    g_clear_pointer(&parsed, g_uri_unref);
+    return label != NULL ? label : g_strdup(uri != NULL ? uri : "This page");
+}
+
+/* The user answered the default permission dialog; Block unless Allow. */
+static void
+servo_gtk_web_view_on_permission_response(GtkDialog *dialog, gint response, gpointer user_data)
+{
+    ServoGtkPermissionRequest *request = user_data;
+
+    if (response == GTK_RESPONSE_ACCEPT) {
+        servo_gtk_permission_request_allow(request);
+    } else {
+        servo_gtk_permission_request_deny(request);
+    }
+    gtk_widget_destroy(GTK_WIDGET(dialog));
+}
+
+/*
+ * The default answer when no ::permission-request handler took the request:
+ * ask the user about the microphone and camera, deny everything else.
+ */
+static void
+servo_gtk_web_view_ask_permission(ServoGtkWebView *self, ServoGtkPermissionRequest *request)
+{
+    const gchar *purpose =
+        servo_gtk_web_view_permission_purpose(servo_gtk_permission_request_get_permission(request));
+    GtkWidget   *toplevel;
+    GtkWidget   *dialog;
+    gchar       *origin;
+
+    if (purpose == NULL) {
+        servo_gtk_permission_request_deny(request);
+        return;
+    }
+
+    toplevel = gtk_widget_get_toplevel(GTK_WIDGET(self));
+    origin = servo_gtk_web_view_origin_label(servo_gtk_permission_request_get_uri(request));
+    dialog = gtk_message_dialog_new(GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel) : NULL,
+                                    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+                                    GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
+                                    "%s wants to %s", origin, purpose);
+    g_free(origin);
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
+                                             "Only allow this for sites you trust.");
+    gtk_dialog_add_buttons(GTK_DIALOG(dialog),
+                           "Block", GTK_RESPONSE_REJECT,
+                           "Allow", GTK_RESPONSE_ACCEPT,
+                           NULL);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_REJECT);
+    /* Owned by the dialog: closing it any other way is a denial too. */
+    g_signal_connect_data(dialog, "response",
+                          G_CALLBACK(servo_gtk_web_view_on_permission_response),
+                          g_object_ref(request), (GClosureNotify) (void (*)(void)) g_object_unref, 0);
+    gtk_widget_show(dialog);
+}
+
+/*
+ * ServoPermissionRequestCallback: the page asks for a permission. Offer it to
+ * ::permission-request handlers, then fall back to the default dialog. A
+ * request nobody keeps or answers is denied when it is finalized.
+ */
+static void
+servo_gtk_web_view_on_permission_request(ServoPermissionRequest *engine_request, gpointer user_data)
+{
+    ServoGtkWebView           *self = SERVO_GTK_WEB_VIEW(user_data);
+    ServoGtkPermissionRequest *request = servo_gtk_permission_request_new_for_engine(engine_request);
+    gboolean                   handled = FALSE;
+
+    g_signal_emit(self, signals[PERMISSION_REQUEST], 0, request, &handled);
+    if (!handled && !servo_gtk_permission_request_is_answered(request)) {
+        servo_gtk_web_view_ask_permission(self, request);
+    }
+    g_object_unref(request);
+}
+
 /* Pump Servo's event loop once per frame clock tick. */
 static gboolean
 servo_gtk_web_view_tick(GtkWidget     *widget,
@@ -1288,6 +1392,8 @@ servo_gtk_web_view_create_idle(gpointer user_data)
             servo_gtk_web_view_on_context_menu_hidden, self);
         servo_webview_set_file_picker_callback(
             self->servo, servo_gtk_web_view_on_file_picker, self);
+        servo_webview_set_permission_request_callback(
+            self->servo, servo_gtk_web_view_on_permission_request, self);
         /* A new web view starts out loading its first page, so Servo never
          * reports that STARTED as a change; report it from here. */
         if (servo_webview_get_load_status(self->servo) == SERVO_LOAD_STATUS_STARTED ||
@@ -1714,6 +1820,38 @@ servo_gtk_web_view_class_init(ServoGtkWebViewClass *klass)
             SERVO_GTK_TYPE_CONTEXT_MENU_FLAGS,
             G_TYPE_STRING,
             G_TYPE_STRING
+        );
+
+    /**
+     * ServoGtkWebView::permission-request:
+     * @self: the #ServoGtkWebView
+     * @request: what the page asks for
+     *
+     * Emitted when the page asks for a permission: the microphone or camera
+     * for `getUserMedia()`, geolocation, notifications, ...
+     *
+     * Answer with servo_gtk_permission_request_allow() or
+     * servo_gtk_permission_request_deny() and return %TRUE. The answer may
+     * come later -- after a dialog of your own -- if you keep a reference to
+     * @request until then; a request dropped unanswered is denied.
+     *
+     * If no handler returns %TRUE, the web view asks the user about the
+     * microphone and camera with a dialog of its own and denies everything
+     * else.
+     *
+     * Returns: %TRUE if the request was handled
+     */
+    signals[PERMISSION_REQUEST] =
+        g_signal_new(
+            "permission-request",
+            G_TYPE_FROM_CLASS(klass),
+            G_SIGNAL_RUN_LAST,
+            0,          /* no class handler: the default runs when unhandled */
+            g_signal_accumulator_true_handled, NULL,
+            NULL,       /* default (generic) C marshaller */
+            G_TYPE_BOOLEAN,
+            1,
+            SERVO_GTK_TYPE_PERMISSION_REQUEST
         );
 }
 
