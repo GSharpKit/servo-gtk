@@ -96,6 +96,9 @@ struct _ServoGtkWebViewPrivate {
     /* The last right-button press, so the popup can anchor to it -- Wayland
      * only grants a popup tied to a recent input event. */
     GdkEvent         *context_trigger;
+    /* The file picker Servo asked for and its dialog, until it is answered. */
+    ServoFilePicker      *file_picker;
+    GtkFileChooserNative *file_chooser;
 };
 
 /* Input the child has to select: events reach this widget by bubbling up. */
@@ -584,6 +587,123 @@ servo_gtk_web_view_on_context_menu_hidden(gpointer user_data)
     }
 }
 
+/*
+ * Answer a pending file picker with no files and close its dialog: the web
+ * view is going, or the page asked for a new one.
+ */
+static void
+servo_gtk_web_view_cancel_file_picker(ServoGtkWebView *self)
+{
+    if (self->priv->file_chooser != NULL) {
+        GtkFileChooserNative *chooser = self->priv->file_chooser;
+
+        self->priv->file_chooser = NULL;
+        g_signal_handlers_disconnect_by_data(chooser, self);
+        gtk_native_dialog_destroy(GTK_NATIVE_DIALOG(chooser));
+        g_object_unref(chooser);
+    }
+    if (self->priv->file_picker != NULL) {
+        servo_file_picker_dismiss(self->priv->file_picker);
+        self->priv->file_picker = NULL;
+    }
+}
+
+/* The file dialog closed: hand the chosen files to the page. */
+static void
+servo_gtk_web_view_on_file_chooser_response(GtkNativeDialog *dialog,
+                                            gint             response,
+                                            gpointer         user_data)
+{
+    ServoGtkWebView *self = SERVO_GTK_WEB_VIEW(user_data);
+    ServoFilePicker *picker = self->priv->file_picker;
+    GPtrArray       *paths = g_ptr_array_new_with_free_func(g_free);
+
+    if (GTK_FILE_CHOOSER_NATIVE(dialog) != self->priv->file_chooser) {
+        g_ptr_array_unref(paths);
+        return;
+    }
+
+    /* Local file names only; a dismissed dialog leaves none, which answers
+     * the picker too. */
+    if (response == GTK_RESPONSE_ACCEPT) {
+        GSList *names = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(dialog));
+
+        for (GSList *l = names; l != NULL; l = l->next) {
+            g_ptr_array_add(paths, l->data);
+        }
+        g_slist_free(names);
+    }
+
+    self->priv->file_picker = NULL;
+    self->priv->file_chooser = NULL;
+    servo_file_picker_submit(picker, (const char *const *) paths->pdata, paths->len);
+
+    g_ptr_array_unref(paths);
+    g_object_unref(dialog);
+}
+
+/*
+ * ServoFilePickerCallback: an <input type="file"> was activated. Show a
+ * native file dialog; only what the user picks there reaches the page.
+ */
+static void
+servo_gtk_web_view_on_file_picker(ServoFilePicker *picker, gpointer user_data)
+{
+    ServoGtkWebView      *self = SERVO_GTK_WEB_VIEW(user_data);
+    GtkWidget            *toplevel = gtk_widget_get_toplevel(GTK_WIDGET(self));
+    GtkFileChooserNative *chooser;
+    gsize                 n_filters = servo_file_picker_get_n_filters(picker);
+
+    /* Only one dialog at a time: a new request replaces the old one. */
+    servo_gtk_web_view_cancel_file_picker(self);
+
+    chooser = gtk_file_chooser_native_new(
+        NULL, GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel) : NULL,
+        GTK_FILE_CHOOSER_ACTION_OPEN, NULL, NULL);
+    gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(chooser), TRUE);
+    gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(chooser),
+                                         servo_file_picker_get_select_multiple(picker));
+    gtk_file_chooser_set_local_only(GTK_FILE_CHOOSER(chooser), TRUE);
+
+    if (n_filters > 0) {
+        GtkFileFilter *accepted = gtk_file_filter_new();
+        GtkFileFilter *all = gtk_file_filter_new();
+
+        gtk_file_filter_set_name(accepted, "Supported files");
+        for (gsize i = 0; i < n_filters; i++) {
+            const char *suffix = servo_file_picker_get_filter(picker, i);
+            gchar      *lower;
+            gchar      *upper;
+
+            if (suffix == NULL) {
+                continue;
+            }
+            /* GTK 3 patterns are case-sensitive: take "MP3" as well as "mp3". */
+            lower = g_strconcat("*.", suffix, NULL);
+            upper = g_ascii_strup(lower, -1);
+            gtk_file_filter_add_pattern(accepted, lower);
+            if (g_strcmp0(lower, upper) != 0) {
+                gtk_file_filter_add_pattern(accepted, upper);
+            }
+            g_free(lower);
+            g_free(upper);
+        }
+        gtk_file_filter_set_name(all, "All files");
+        gtk_file_filter_add_pattern(all, "*");
+
+        /* The chooser takes ownership of both filters. */
+        gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(chooser), accepted);
+        gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(chooser), all);
+        gtk_file_chooser_set_filter(GTK_FILE_CHOOSER(chooser), accepted);
+    }
+
+    self->priv->file_picker = picker;
+    self->priv->file_chooser = chooser;
+    g_signal_connect(chooser, "response",
+                     G_CALLBACK(servo_gtk_web_view_on_file_chooser_response), self);
+    gtk_native_dialog_show(GTK_NATIVE_DIALOG(chooser));
+}
+
 /* Pump Servo's event loop once per frame clock tick. */
 static gboolean
 servo_gtk_web_view_tick(GtkWidget     *widget,
@@ -873,6 +993,7 @@ servo_gtk_web_view_dispose(GObject *object)
         servo_gtk_web_view_destroy_context_popup(self);
         g_clear_pointer(&self->priv->context_trigger, gdk_event_free);
         g_clear_object(&self->priv->context_actions);
+        servo_gtk_web_view_cancel_file_picker(self);
     }
 
     /* Before the child goes: a GL handle still needs the area's context. */
@@ -990,6 +1111,7 @@ servo_gtk_web_view_on_gl_unrealize(GtkWidget *area, gpointer user_data)
     if (self->servo != NULL) {
         servo_gtk_web_view_dismiss_context_menu(self);
         servo_gtk_web_view_destroy_context_popup(self);
+        servo_gtk_web_view_cancel_file_picker(self);
         servo_webview_free(self->servo);
         self->servo = NULL;
         servo_gtk_web_view_update_scroll_polling(self);
@@ -1164,6 +1286,8 @@ servo_gtk_web_view_create_idle(gpointer user_data)
         servo_webview_set_context_menu_callback(
             self->servo, servo_gtk_web_view_on_context_menu,
             servo_gtk_web_view_on_context_menu_hidden, self);
+        servo_webview_set_file_picker_callback(
+            self->servo, servo_gtk_web_view_on_file_picker, self);
         /* A new web view starts out loading its first page, so Servo never
          * reports that STARTED as a change; report it from here. */
         if (servo_webview_get_load_status(self->servo) == SERVO_LOAD_STATUS_STARTED ||

@@ -274,6 +274,37 @@ bool        servo_context_menu_item_enabled(const ServoContextMenu *menu, size_t
 void servo_context_menu_select(ServoContextMenu *menu, uint32_t action);
 void servo_context_menu_dismiss(ServoContextMenu *menu);
 
+/*
+ * File picker. Activating an <input type="file"> (a click, or the page's own
+ * input.click()) asks for files, handed over as an opaque ServoFilePicker. The
+ * host owns it until it calls exactly one of servo_file_picker_submit() or
+ * servo_file_picker_dismiss(); that may happen later, from the main loop. The
+ * chosen files show up in the input's `files`, so the page can upload them.
+ */
+typedef struct ServoFilePicker ServoFilePicker;
+
+typedef void (*ServoFilePickerCallback)(ServoFilePicker *picker, void *user_data);
+
+/* With no callback pickers are dismissed unseen: file inputs get no files. */
+void servo_webview_set_file_picker_callback(ServoWebViewHandle     *webview,
+                                            ServoFilePickerCallback callback,
+                                            void                   *user_data);
+
+/* Whether the page allows several files (<input multiple>). */
+bool servo_file_picker_get_select_multiple(const ServoFilePicker *picker);
+/* File extensions from the input's `accept`, without the dot ("mp3"); none
+ * means any file. Valid until the picker is finished; NULL out of range. */
+size_t      servo_file_picker_get_n_filters(const ServoFilePicker *picker);
+const char *servo_file_picker_get_filter(const ServoFilePicker *picker, size_t index);
+
+/* Finish the picker: hand over `n_paths` file names in the platform's file
+ * name encoding (as g_file_get_path() returns them; NULL entries are skipped,
+ * none left dismisses), or choose nothing. Either frees `picker`. */
+void servo_file_picker_submit(ServoFilePicker    *picker,
+                              const char *const  *paths,
+                              size_t              n_paths);
+void servo_file_picker_dismiss(ServoFilePicker *picker);
+
 /* The current SERVO_LOAD_STATUS_* value; COMPLETE for a NULL handle. */
 uint32_t servo_webview_get_load_status(ServoWebViewHandle *webview);
 

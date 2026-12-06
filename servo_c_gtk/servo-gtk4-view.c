@@ -99,6 +99,10 @@ struct _ServoGtkWebViewPrivate {
     GSimpleActionGroup *context_actions;
     /* The popover closed; answer and destroy it from an idle. */
     guint               context_closed_id;
+    /* The file picker Servo asked for, until it is answered, and what
+     * closes its dialog early. */
+    ServoFilePicker    *file_picker;
+    GCancellable       *file_cancellable;
 };
 
 G_DEFINE_TYPE_WITH_CODE(ServoGtkWebView, servo_gtk_web_view, GTK_TYPE_WIDGET,
@@ -536,6 +540,165 @@ servo_gtk_web_view_on_context_menu_hidden(gpointer user_data)
     }
 }
 
+/*
+ * Answer a pending file picker with no files and close its dialog: the web
+ * view is going, or the page asked for a new one.
+ */
+static void
+servo_gtk_web_view_cancel_file_picker(ServoGtkWebView *self)
+{
+    if (self->priv->file_cancellable != NULL) {
+        g_cancellable_cancel(self->priv->file_cancellable);
+        g_clear_object(&self->priv->file_cancellable);
+    }
+    if (self->priv->file_picker != NULL) {
+        servo_file_picker_dismiss(self->priv->file_picker);
+        self->priv->file_picker = NULL;
+    }
+}
+
+#if GTK_CHECK_VERSION(4, 10, 0)
+typedef struct {
+    ServoGtkWebView *self;
+    /* Identifies this dialog: still priv->file_cancellable unless the picker
+     * was answered without it. A picker pointer could be reused by the next
+     * request; this reference cannot. */
+    GCancellable    *cancellable;
+    gboolean         multiple;
+} ServoGtkFileDialogClosure;
+
+/* Add the local path of `file` to `paths`; non-local files are skipped. */
+static void
+servo_gtk_web_view_add_file_path(GPtrArray *paths, GFile *file)
+{
+    gchar *path = g_file_get_path(file);
+
+    if (path != NULL) {
+        g_ptr_array_add(paths, path);
+    }
+}
+
+/* The file dialog closed: hand the chosen files to the page. */
+static void
+servo_gtk_web_view_on_files_chosen(GObject      *source,
+                                   GAsyncResult *result,
+                                   gpointer      user_data)
+{
+    ServoGtkFileDialogClosure *closure = user_data;
+    ServoGtkWebView           *self = closure->self;
+    GtkFileDialog             *dialog = GTK_FILE_DIALOG(source);
+    GPtrArray                 *paths = g_ptr_array_new_with_free_func(g_free);
+    GError                    *error = NULL;
+
+    if (closure->multiple) {
+        GListModel *files = gtk_file_dialog_open_multiple_finish(dialog, result, &error);
+
+        if (files != NULL) {
+            guint n = g_list_model_get_n_items(files);
+
+            for (guint i = 0; i < n; i++) {
+                GFile *file = g_list_model_get_item(files, i);
+
+                servo_gtk_web_view_add_file_path(paths, file);
+                g_object_unref(file);
+            }
+            g_object_unref(files);
+        }
+    } else {
+        GFile *file = gtk_file_dialog_open_finish(dialog, result, &error);
+
+        if (file != NULL) {
+            servo_gtk_web_view_add_file_path(paths, file);
+            g_object_unref(file);
+        }
+    }
+    /* Cancelled or dismissed: no files, which is an answer too. */
+    g_clear_error(&error);
+
+    /* Unless the picker was already answered, by
+     * servo_gtk_web_view_cancel_file_picker(). */
+    if (self->priv->file_cancellable == closure->cancellable) {
+        ServoFilePicker *picker = self->priv->file_picker;
+
+        self->priv->file_picker = NULL;
+        g_clear_object(&self->priv->file_cancellable);
+        servo_file_picker_submit(picker, (const char *const *) paths->pdata, paths->len);
+    }
+
+    g_ptr_array_unref(paths);
+    g_object_unref(closure->cancellable);
+    g_object_unref(self);
+    g_free(closure);
+}
+#endif
+
+/*
+ * ServoFilePickerCallback: an <input type="file"> was activated. Show a
+ * native file dialog; only what the user picks there reaches the page.
+ */
+static void
+servo_gtk_web_view_on_file_picker(ServoFilePicker *picker, gpointer user_data)
+{
+    ServoGtkWebView *self = SERVO_GTK_WEB_VIEW(user_data);
+
+    /* Only one dialog at a time: a new request replaces the old one. */
+    servo_gtk_web_view_cancel_file_picker(self);
+
+#if GTK_CHECK_VERSION(4, 10, 0)
+    GtkFileDialog             *dialog = gtk_file_dialog_new();
+    ServoGtkFileDialogClosure *closure = g_new0(ServoGtkFileDialogClosure, 1);
+    GtkRoot                   *root = gtk_widget_get_root(GTK_WIDGET(self));
+    gsize                      n_filters = servo_file_picker_get_n_filters(picker);
+
+    if (n_filters > 0) {
+        GListStore    *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+        GtkFileFilter *accepted = gtk_file_filter_new();
+        GtkFileFilter *all = gtk_file_filter_new();
+
+        gtk_file_filter_set_name(accepted, "Supported files");
+        for (gsize i = 0; i < n_filters; i++) {
+            const char *suffix = servo_file_picker_get_filter(picker, i);
+
+            if (suffix != NULL) {
+                gtk_file_filter_add_suffix(accepted, suffix);
+            }
+        }
+        gtk_file_filter_set_name(all, "All files");
+        gtk_file_filter_add_pattern(all, "*");
+
+        g_list_store_append(filters, accepted);
+        g_list_store_append(filters, all);
+        gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+        gtk_file_dialog_set_default_filter(dialog, accepted);
+        g_object_unref(filters);
+        g_object_unref(accepted);
+        g_object_unref(all);
+    }
+
+    self->priv->file_picker = picker;
+    self->priv->file_cancellable = g_cancellable_new();
+
+    closure->self = g_object_ref(self);
+    closure->cancellable = g_object_ref(self->priv->file_cancellable);
+    closure->multiple = servo_file_picker_get_select_multiple(picker);
+
+    if (closure->multiple) {
+        gtk_file_dialog_open_multiple(dialog, GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : NULL,
+                                      self->priv->file_cancellable,
+                                      servo_gtk_web_view_on_files_chosen, closure);
+    } else {
+        gtk_file_dialog_open(dialog, GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : NULL,
+                             self->priv->file_cancellable,
+                             servo_gtk_web_view_on_files_chosen, closure);
+    }
+    g_object_unref(dialog);
+#else
+    /* GtkFileDialog needs GTK 4.10; without it the input gets no files. */
+    g_warning("Servo: file inputs need GTK 4.10 or newer.");
+    servo_file_picker_dismiss(picker);
+#endif
+}
+
 /* Pump Servo's event loop once per frame clock tick. */
 static gboolean
 servo_gtk_web_view_tick(GtkWidget     *widget,
@@ -824,6 +987,7 @@ servo_gtk_web_view_dispose(GObject *object)
         servo_gtk_web_view_dismiss_context_menu(self);
         servo_gtk_web_view_destroy_context_popover(self);
         g_clear_object(&self->priv->context_actions);
+        servo_gtk_web_view_cancel_file_picker(self);
     }
 
     /* Before the child goes: a GL handle still needs the area's context. */
@@ -952,6 +1116,7 @@ servo_gtk_web_view_on_gl_unrealize(GtkWidget *area, gpointer user_data)
     if (self->servo != NULL) {
         servo_gtk_web_view_dismiss_context_menu(self);
         servo_gtk_web_view_destroy_context_popover(self);
+        servo_gtk_web_view_cancel_file_picker(self);
         servo_webview_free(self->servo);
         self->servo = NULL;
         servo_gtk_web_view_update_scroll_polling(self);
@@ -1136,6 +1301,8 @@ servo_gtk_web_view_ensure_servo(ServoGtkWebView *self, gint width, gint height)
     servo_webview_set_context_menu_callback(
         self->servo, servo_gtk_web_view_on_context_menu,
         servo_gtk_web_view_on_context_menu_hidden, self);
+    servo_webview_set_file_picker_callback(
+        self->servo, servo_gtk_web_view_on_file_picker, self);
     /* A new web view starts out loading its first page, so Servo never
      * reports that STARTED as a change; report it from here. */
     if (servo_webview_get_load_status(self->servo) == SERVO_LOAD_STATUS_STARTED ||

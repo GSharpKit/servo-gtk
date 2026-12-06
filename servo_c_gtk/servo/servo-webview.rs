@@ -73,6 +73,13 @@ mod context_menu;
 
 use context_menu::ServoContextMenu;
 
+/// The file dialog an `<input type="file">` asks for, handed to C as an
+/// opaque handle.
+#[path = "servo-file-picker.rs"]
+mod file_picker;
+
+use file_picker::ServoFilePicker;
+
 /// Called once per rendered frame with a tightly-packed RGBA8 buffer.
 ///
 /// The pointer is only valid for the duration of the call; the host **must**
@@ -145,6 +152,12 @@ pub type ServoContextMenuCallback = extern "C" fn(
 /// still required and simply has no effect.
 pub type ServoContextMenuHiddenCallback = extern "C" fn(user_data: *mut c_void);
 
+/// Called when the page wants files chosen (an `<input type="file">` was
+/// activated). The host owns `picker` and must finish it with exactly one of
+/// `servo_file_picker_submit` or `servo_file_picker_dismiss`, now or later.
+pub type ServoFilePickerCallback =
+    extern "C" fn(picker: *mut ServoFilePicker, user_data: *mut c_void);
+
 /// Called for every `console.*` message logged by the page. `level` is a
 /// `SERVO_CONSOLE_*` value and `message` is a NUL-terminated UTF-8 string valid
 /// only for the duration of the call.
@@ -200,6 +213,11 @@ struct ContextMenuCallbacks {
     user_data: *mut c_void,
 }
 
+struct FilePickerCallback {
+    func: ServoFilePickerCallback,
+    user_data: *mut c_void,
+}
+
 struct UrlCallback {
     func: ServoUrlChangedCallback,
     user_data: *mut c_void,
@@ -229,6 +247,7 @@ struct EmbedderDelegate {
     /// `hide_embedder_control` can be passed on.
     context_menu_id: Cell<Option<EmbedderControlId>>,
     console_callback: RefCell<Option<ConsoleCallback>>,
+    file_picker_callback: RefCell<Option<FilePickerCallback>>,
     /// Set once the top-level browsing context exists, see
     /// [`EmbedderDelegate::load_when_ready`].
     browsing_context_ready: Cell<bool>,
@@ -262,12 +281,28 @@ impl EmbedderDelegate {
             context_menu_callbacks: RefCell::new(None),
             context_menu_id: Cell::new(None),
             console_callback: RefCell::new(None),
+            file_picker_callback: RefCell::new(None),
             browsing_context_ready: Cell::new(false),
             pending_load: RefCell::new(None),
             has_presented: Cell::new(false),
             hold_frames_since: Cell::new(None),
             frame_held: Cell::new(false),
         }
+    }
+
+    /// Hand a file picker to the host. Without a callback it is dismissed,
+    /// so the input simply gets no files -- as before.
+    fn show_file_picker(&self, picker: servo::FilePicker) {
+        let Some((func, user_data)) = self
+            .file_picker_callback
+            .borrow()
+            .as_ref()
+            .map(|c| (c.func, c.user_data))
+        else {
+            return picker.dismiss();
+        };
+        let picker = Box::into_raw(Box::new(ServoFilePicker::new(picker)));
+        func(picker, user_data);
     }
 
     /// A navigation started. The very first page has nothing to keep on
@@ -430,11 +465,13 @@ impl WebViewDelegate for EmbedderDelegate {
     }
 
     fn show_embedder_control(&self, _webview: WebView, control: EmbedderControl) {
-        // Only the context menu is handled. Every other control (select
-        // popups, colour pickers, dialogs) is dropped, which answers it with
-        // Servo's default -- as before.
-        let EmbedderControl::ContextMenu(menu) = control else {
-            return;
+        // Only the context menu and the file picker are handled. Every other
+        // control (select popups, colour pickers, dialogs) is dropped, which
+        // answers it with Servo's default -- as before.
+        let menu = match control {
+            EmbedderControl::ContextMenu(menu) => menu,
+            EmbedderControl::FilePicker(picker) => return self.show_file_picker(picker),
+            _ => return,
         };
         let Some((show, user_data)) = self
             .context_menu_callbacks
@@ -1283,6 +1320,26 @@ pub unsafe extern "C" fn servo_webview_set_navigation_request_callback(
     };
     *handle.delegate.navigation_callback.borrow_mut() =
         callback.map(|func| NavigationCallback { func, user_data });
+}
+
+/// Register the file-picker callback, invoked when the page wants files
+/// chosen. Pass a NULL `callback` to clear it; pickers are then dismissed
+/// unseen, so file inputs get no files.
+///
+/// # Safety
+/// `webview` must be a valid handle. `user_data` is stored verbatim and handed
+/// back to the callback; its lifetime is the caller's responsibility.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_webview_set_file_picker_callback(
+    webview: *mut ServoWebViewHandle,
+    callback: Option<ServoFilePickerCallback>,
+    user_data: *mut c_void,
+) {
+    let Some(handle) = (unsafe { as_handle(webview) }) else {
+        return;
+    };
+    *handle.delegate.file_picker_callback.borrow_mut() =
+        callback.map(|func| FilePickerCallback { func, user_data });
 }
 
 /// Register the context-menu callbacks. `show` receives each menu the page

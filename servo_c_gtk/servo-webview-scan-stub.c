@@ -154,6 +154,30 @@ bool servo_context_menu_item_enabled(const ServoContextMenu *menu, size_t index)
 void servo_context_menu_select(ServoContextMenu *menu, uint32_t action) { (void) menu; (void) action; }
 void servo_context_menu_dismiss(ServoContextMenu *menu) { (void) menu; }
 
+void
+servo_webview_set_file_picker_callback(ServoWebViewHandle     *webview,
+                                       ServoFilePickerCallback callback,
+                                       void                   *user_data)
+{
+    (void) webview; (void) callback; (void) user_data;
+}
+
+bool servo_file_picker_get_select_multiple(const ServoFilePicker *picker) { (void) picker; return false; }
+size_t servo_file_picker_get_n_filters(const ServoFilePicker *picker) { (void) picker; return 0; }
+
+const char *servo_file_picker_get_filter(const ServoFilePicker *picker, size_t index)
+{
+    (void) picker; (void) index;
+    return NULL;
+}
+
+void servo_file_picker_submit(ServoFilePicker *picker, const char *const *paths, size_t n_paths)
+{
+    (void) picker; (void) paths; (void) n_paths;
+}
+
+void servo_file_picker_dismiss(ServoFilePicker *picker) { (void) picker; }
+
 uint32_t servo_webview_get_load_status(ServoWebViewHandle *webview)
 {
     (void) webview;
