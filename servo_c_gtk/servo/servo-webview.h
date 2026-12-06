@@ -381,6 +381,26 @@ void servo_audio_input_set_provider(const char                   *label,
                                     ServoAudioInputActiveCallback callback,
                                     void                         *user_data);
 
+/* The host's audio inputs: what pages see in enumerateDevices() and ask for
+ * with getUserMedia({audio: {deviceId}}). `id` is stable and opaque. */
+typedef struct {
+    const char *id;
+    const char *label;
+    bool        is_default;
+} ServoAudioInputDevice;
+
+/* Replace the list (copied; pages get a devicechange event). With none,
+ * pages see one generic input. */
+void servo_audio_input_set_devices(const ServoAudioInputDevice *devices, size_t n);
+
+/* Pages want another input: the id the most recently started reading track
+ * asked for, or NULL for the default. Capture from it. Servo's audio thread
+ * (or the main thread); before the matching active callback. */
+typedef void (*ServoAudioInputDeviceCallback)(const char *device_id, void *user_data);
+
+void servo_audio_input_set_device_callback(ServoAudioInputDeviceCallback callback,
+                                           void                         *user_data);
+
 /*
  * Decoder for pages' AudioContext.decodeAudioData(), process-wide. Without
  * one, decoding fails. The callback runs on an engine worker thread with the

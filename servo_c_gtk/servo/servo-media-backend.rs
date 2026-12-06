@@ -32,7 +32,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::mpsc::Sender;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once, Weak};
 use std::time::{Duration, Instant};
 
@@ -201,17 +201,33 @@ impl AudioBackend for HostMediaBackend {
 struct HostDeviceMonitor;
 
 impl MediaDeviceMonitor for HostDeviceMonitor {
+    /// The host's inputs ([`servo_audio_input_set_devices`]), the default
+    /// first; one generic input if it gave none. The page shim hides labels
+    /// and ids until the page may use the microphone, as browsers do.
     fn enumerate_devices(&self) -> Option<Vec<MediaDeviceInfo>> {
         let input = input();
-        let devices = match &input.provider {
-            Some(provider) => vec![MediaDeviceInfo {
+        let Some(provider) = &input.provider else {
+            return Some(Vec::new());
+        };
+        if input.devices.is_empty() {
+            return Some(vec![MediaDeviceInfo {
                 device_id: "default".to_owned(),
                 kind: MediaDeviceKind::AudioInput,
                 label: provider.label.clone(),
-            }],
-            None => Vec::new(),
-        };
-        Some(devices)
+            }]);
+        }
+        let mut devices: Vec<_> = input.devices.iter().collect();
+        devices.sort_by_key(|device| !device.is_default);
+        Some(
+            devices
+                .into_iter()
+                .map(|device| MediaDeviceInfo {
+                    device_id: device.id.clone(),
+                    kind: MediaDeviceKind::AudioInput,
+                    label: device.label.clone(),
+                })
+                .collect(),
+        )
     }
 }
 
@@ -588,9 +604,42 @@ struct Provider {
 // its business.
 unsafe impl Send for Provider {}
 
+/// One of the host's inputs.
+struct HostDevice {
+    id: String,
+    label: String,
+    is_default: bool,
+}
+
+struct DeviceCallback {
+    callback: ServoAudioInputDeviceCallback,
+    user_data: *mut c_void,
+}
+
+// As for the provider.
+unsafe impl Send for DeviceCallback {}
+
+/// The devices to tell the host about, see [`notify_activity`].
+#[derive(Default)]
+struct Changes {
+    active: Option<(ServoAudioInputActiveCallback, *mut c_void, bool)>,
+    device: Option<(ServoAudioInputDeviceCallback, *mut c_void, Option<String>)>,
+}
+
+/// Orders reader starts, to find the most recent.
+static READER_STARTS: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Default)]
 struct HostInput {
     provider: Option<Provider>,
+    /// The host's inputs, see [`servo_audio_input_set_devices`].
+    devices: Vec<HostDevice>,
+    /// Bumped whenever `devices` changes, so pages can be told (devicechange).
+    devices_version: u64,
+    device_callback: Option<DeviceCallback>,
+    /// The device the host was last told pages want (`None` inside: the
+    /// default); `None` before the first report.
+    wanted_device: Option<Option<String>>,
     /// Our `getUserMedia` streams by track id, so readers of them can be told
     /// apart, with what the page did to the track.
     streams: HashMap<String, Arc<TrackState>>,
@@ -608,19 +657,39 @@ impl HostInput {
     /// Prune dead readers, and work out whether the provider has to be told
     /// that the microphone went into or out of use. The call itself must
     /// happen without the lock held: the host may push audio from it.
-    fn activity_change(&mut self) -> Option<(ServoAudioInputActiveCallback, *mut c_void, bool)> {
+    fn activity_change(&mut self) -> Changes {
         self.readers.retain(|reader| reader.strong_count() > 0);
-        let active = self
+        // The reading readers; the most recently started decides the device.
+        let reading: Vec<(u64, Option<String>)> = self
             .readers
             .iter()
             .filter_map(Weak::upgrade)
-            .any(|reader| reader.lock().started && !reader.track.stopped.load(Ordering::Relaxed));
-        if active == self.active {
-            return None;
+            .filter_map(|reader| {
+                let state = reader.lock();
+                (state.started && !reader.track.stopped.load(Ordering::Relaxed)).then(|| {
+                    let device = reader.track.device.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                    (state.started_seq, device)
+                })
+            })
+            .collect();
+        let mut changes = Changes::default();
+
+        let wanted = reading.iter().max_by_key(|(seq, _)| *seq).and_then(|(_, device)| device.clone());
+        if !reading.is_empty() && self.wanted_device.as_ref() != Some(&wanted) {
+            self.wanted_device = Some(wanted.clone());
+            if let Some(callback) = &self.device_callback {
+                changes.device = Some((callback.callback, callback.user_data, wanted));
+            }
         }
-        self.active = active;
-        let provider = self.provider.as_ref()?;
-        Some((provider.callback, provider.user_data, active))
+
+        let active = !reading.is_empty();
+        if active != self.active {
+            self.active = active;
+            if let Some(provider) = &self.provider {
+                changes.active = Some((provider.callback, provider.user_data, active));
+            }
+        }
+        changes
     }
 }
 
@@ -634,8 +703,13 @@ fn input() -> MutexGuard<'static, HostInput> {
 /// Re-check whether the microphone is in use and tell the provider if that
 /// changed.
 fn notify_activity() {
-    let change = input().activity_change();
-    if let Some((callback, user_data, active)) = change {
+    let changes = input().activity_change();
+    // The device first, so capture starts on the right one.
+    if let Some((callback, user_data, device)) = changes.device {
+        let device = device.and_then(|device| std::ffi::CString::new(device).ok());
+        callback(device.as_ref().map_or(std::ptr::null(), |device| device.as_ptr()), user_data);
+    }
+    if let Some((callback, user_data, active)) = changes.active {
         callback(active, user_data);
     }
 }
@@ -647,6 +721,9 @@ fn notify_activity() {
 struct TrackState {
     stopped: AtomicBool,
     disabled: AtomicBool,
+    /// The device the page asked for (`getUserMedia({audio: {deviceId}})`,
+    /// reported by the shim); `None`: the default.
+    device: Mutex<Option<String>>,
 }
 
 /// One reader's queue: microphone audio resampled to its context's rate.
@@ -657,6 +734,8 @@ struct ReaderQueue {
 
 struct ReaderState {
     started: bool,
+    /// When it started, in [`READER_STARTS`] order.
+    started_seq: u64,
     sample_rate: f64,
     samples: VecDeque<f32>,
     resampler: Resampler,
@@ -668,6 +747,7 @@ impl ReaderQueue {
             track,
             inner: Mutex::new(ReaderState {
                 started: false,
+                started_seq: 0,
                 sample_rate: f64::from(sample_rate),
                 samples: VecDeque::new(),
                 resampler: Resampler::default(),
@@ -725,7 +805,11 @@ impl AudioStreamReader for HostInputReader {
     }
 
     fn start(&self) {
-        self.queue.lock().started = true;
+        {
+            let mut state = self.queue.lock();
+            state.started = true;
+            state.started_seq = READER_STARTS.fetch_add(1, Ordering::Relaxed) + 1;
+        }
         notify_activity();
     }
 
@@ -817,6 +901,21 @@ pub(crate) fn set_track_state(id: &str, stopped: bool, enabled: bool) {
     if stopped && !was_stopped {
         notify_activity();
     }
+}
+
+/// The page asked for `device` (a host device id; `None`: the default) on
+/// microphone track `id`. Unknown ids are ignored.
+pub(crate) fn set_track_device(id: &str, device: Option<String>) {
+    let Some(track) = input().streams.get(id).cloned() else {
+        return;
+    };
+    *track.device.lock().unwrap_or_else(|p| p.into_inner()) = device;
+    notify_activity();
+}
+
+/// Changes whenever the host's device list does.
+pub(crate) fn devices_version() -> u64 {
+    input().devices_version
 }
 
 // ==========================================================================
@@ -1023,6 +1122,73 @@ pub unsafe extern "C" fn servo_audio_input_set_provider(
         input.active = false;
     }
     notify_activity();
+}
+
+/// One of the host's audio inputs, see [`servo_audio_input_set_devices`].
+#[repr(C)]
+pub struct ServoAudioInputDevice {
+    /// Stable, opaque id (UTF-8): what pages see as `deviceId` and ask for.
+    pub id: *const c_char,
+    /// Human-readable name (UTF-8): the `label`.
+    pub label: *const c_char,
+    /// The system's default input.
+    pub is_default: bool,
+}
+
+/// Called when pages want another input: the device id (UTF-8) the most
+/// recently started reading track asked for, or NULL for the default.
+/// Capture from it. Called on Servo's audio thread (or where the page's
+/// choice arrives), before the matching "active" call when both change.
+pub type ServoAudioInputDeviceCallback = extern "C" fn(device_id: *const c_char, user_data: *mut c_void);
+
+/// Tell pages which inputs exist (`enumerateDevices()`, `deviceId`). Replaces
+/// the previous list; pages get a `devicechange` event. With none, pages see
+/// one generic input.
+///
+/// # Safety
+/// `devices` must point to `n` entries whose strings are NUL-terminated, or
+/// be NULL with `n` 0. Copied: valid only for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_audio_input_set_devices(
+    devices: *const ServoAudioInputDevice,
+    n: usize,
+) {
+    let string = |text: *const c_char| {
+        (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned())
+    };
+    let list: Vec<HostDevice> = if devices.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(devices, n) }
+            .iter()
+            .filter_map(|device| {
+                Some(HostDevice {
+                    id: string(device.id).filter(|id| !id.is_empty())?,
+                    label: string(device.label).unwrap_or_default(),
+                    is_default: device.is_default,
+                })
+            })
+            .collect()
+    };
+    let mut input = input();
+    input.devices = list;
+    input.devices_version += 1;
+}
+
+/// Register the callback that is told which input pages want (see
+/// [`ServoAudioInputDeviceCallback`]); NULL removes it.
+///
+/// # Safety
+/// `user_data` is handed back to `callback`, from any thread; its lifetime is
+/// the caller's responsibility.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_audio_input_set_device_callback(
+    callback: Option<ServoAudioInputDeviceCallback>,
+    user_data: *mut c_void,
+) {
+    let mut input = input();
+    input.device_callback = callback.map(|callback| DeviceCallback { callback, user_data });
+    input.wanted_device = None;
 }
 
 /// Hand captured microphone audio to every page reading it.

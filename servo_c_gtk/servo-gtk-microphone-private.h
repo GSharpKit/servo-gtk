@@ -12,6 +12,12 @@ G_BEGIN_DECLS
 void servo_gtk_microphone_start_providing (void);
 void servo_gtk_microphone_stop_providing (void);
 
+/* Public, declared in servo-gtk3-view.h / servo-gtk4-view.h; repeated so the
+ * shared implementation is checked against them. */
+gchar **servo_gtk_get_microphones (void);
+gchar  *servo_gtk_get_microphone_label (const gchar *id);
+void    servo_gtk_set_microphone (const gchar *id, gboolean exclusive);
+
 G_END_DECLS
 
 #endif /* SERVO_GTK_MICROPHONE_PRIVATE_H */

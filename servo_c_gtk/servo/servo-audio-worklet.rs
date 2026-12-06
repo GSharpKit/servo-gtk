@@ -200,7 +200,11 @@ impl WorkletBridge {
             .drain(..)
             .map(|(id, error)| serde_json::json!({ "id": id, "error": error }))
             .collect();
-        let payload = serde_json::json!({ "taps": taps, "modules": modules });
+        let payload = serde_json::json!({
+            "taps": taps,
+            "modules": modules,
+            "devicesVersion": media_backend::devices_version(),
+        });
 
         let script = format!(
             "(function(){{var s=globalThis[Symbol.for({key})];\
@@ -248,7 +252,8 @@ impl WorkletBridge {
 }
 
 /// What the shim answered: `{active, microphone, taps: [id...],
-/// load: [{id, source}...], tracks: {id: {stopped, enabled}}, errors: [...]}`.
+/// load: [{id, source}...], tracks: {id: {stopped, enabled}},
+/// devices: {track id: device id or null}, errors: [...]}`.
 fn handle_answer(state: &BridgeState, json: &str) {
     let Ok(answer) = serde_json::from_str::<serde_json::Value>(json) else {
         return state.reset();
@@ -266,6 +271,11 @@ fn handle_answer(state: &BridgeState, json: &str) {
     state.set_taps(wanted);
     for error in answer["errors"].as_array().into_iter().flatten() {
         log::warn!("AudioWorklet: {}", error.as_str().unwrap_or_default());
+    }
+    if let Some(devices) = answer["devices"].as_object() {
+        for (id, device) in devices {
+            media_backend::set_track_device(id, device.as_str().map(str::to_owned));
+        }
     }
     if let Some(tracks) = answer["tracks"].as_object() {
         for (id, track) in tracks {

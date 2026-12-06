@@ -130,6 +130,12 @@
         /* WeakRefs to the page's getUserMedia audio tracks, for the
          * microphone indicator: one in use while any of them is live. */
         microphones: [],
+        /* track id -> { device, resolve }: the input a track asked for, not
+         * yet reported; then resolvers waiting for it to be applied. */
+        pendingDevices: new Map(),
+        sentDevices: [],
+        /* The host's device list version, for devicechange. */
+        devicesVersion: undefined,
     };
     const microphoneInUse = () => {
         bridge.microphones = bridge.microphones.filter((ref) => {
@@ -157,6 +163,18 @@
         value: Object.freeze({
             /* The library's side of the bridge, called about once per frame. */
             exchange(payload) {
+                /* Reported last time, applied since: let getUserMedia go on. */
+                for (const resolve of bridge.sentDevices.splice(0)) {
+                    resolve();
+                }
+                if (payload.devicesVersion !== undefined) {
+                    if (bridge.devicesVersion !== undefined &&
+                        payload.devicesVersion !== bridge.devicesVersion &&
+                        typeof navigator !== 'undefined' && navigator.mediaDevices) {
+                        queueMicrotask(() => navigator.mediaDevices.dispatchEvent(new Event('devicechange')));
+                    }
+                    bridge.devicesVersion = payload.devicesVersion;
+                }
                 for (const result of payload.modules || []) {
                     const load = bridge.loads.get(result.id);
                     if (load === undefined) {
@@ -179,13 +197,21 @@
                 const tracks = Object.fromEntries(bridge.tracks);
                 bridge.tracks.clear();
                 const errors = bridge.errors.splice(0);
+                const devices = {};
+                for (const [id, { device, resolve }] of bridge.pendingDevices) {
+                    devices[id] = device;
+                    bridge.sentDevices.push(resolve);
+                }
+                bridge.pendingDevices.clear();
                 return JSON.stringify({
-                    active: bridge.nodes.size > 0 || bridge.loads.size > 0,
+                    active: bridge.nodes.size > 0 || bridge.loads.size > 0 ||
+                        bridge.pendingDevices.size > 0 || bridge.sentDevices.length > 0,
                     microphone: microphoneInUse(),
                     taps: [...bridge.nodes.keys()],
                     load,
                     tracks,
                     errors,
+                    devices,
                 });
             },
             /* The scope module `id` is evaluated in. */
@@ -828,7 +854,7 @@
                     return { deviceId: 'default', groupId: '' };
                 }
                 return {
-                    deviceId: 'default',
+                    deviceId: trackState(this).deviceId ?? 'default',
                     groupId: '',
                     channelCount: 1,
                     sampleRate: 48000,
@@ -844,7 +870,7 @@
                     return { deviceId: 'default', groupId: '' };
                 }
                 return {
-                    deviceId: 'default',
+                    deviceId: trackState(this).deviceId ?? 'default',
                     groupId: '',
                     channelCount: { min: 1, max: 1 },
                     sampleRate: { min: 48000, max: 48000 },
@@ -882,25 +908,107 @@
             }, 'clone'),
         });
 
-        /* The device label getUserMedia's tracks should carry. */
+        /*
+         * getUserMedia: the input the page asks for (audio.deviceId -- Servo's
+         * own getUserMedia ignores it), the device label the tracks carry,
+         * and the indicator. enumerateDevices: hide ids and labels until the
+         * page may use the microphone, as browsers do.
+         */
         if (typeof MediaDevices !== 'undefined' && MediaDevices.prototype.getUserMedia) {
             const nativeGetUserMedia = MediaDevices.prototype.getUserMedia;
             const nativeEnumerate = MediaDevices.prototype.enumerateDevices;
+            const inputs = async (devices) =>
+                (await nativeEnumerate.call(devices).catch(() => [])).filter((d) => d.kind === 'audioinput');
+            /* { id, exact } from a deviceId constraint, or null. */
+            const requestedDevice = (audio) => {
+                if (audio === null || typeof audio !== 'object') {
+                    return null;
+                }
+                const first = (value) => (Array.isArray(value) ? value[0] : value);
+                const constraint = audio.deviceId;
+                if (constraint === undefined || constraint === null) {
+                    return null;
+                }
+                if (typeof constraint === 'object' && !Array.isArray(constraint)) {
+                    if (constraint.exact !== undefined) {
+                        return { id: String(first(constraint.exact)), exact: true };
+                    }
+                    return constraint.ideal !== undefined ? { id: String(first(constraint.ideal)), exact: false } : null;
+                }
+                return { id: String(first(constraint)), exact: false };
+            };
+            const overconstrained = (constraint) => {
+                const error = new DOMException(`No device satisfies the ${constraint} constraint`,
+                    'OverconstrainedError');
+                Object.defineProperty(error, 'constraint', { value: constraint, enumerable: true });
+                return error;
+            };
             Object.defineProperty(MediaDevices.prototype, 'getUserMedia', {
                 configurable: true, enumerable: true, writable: true,
                 value: mask(function getUserMedia(constraints) {
                     const devices = this;
-                    return nativeGetUserMedia.call(this, constraints).then(async (stream) => {
-                        const list = await nativeEnumerate.call(devices).catch(() => []);
-                        const input = list.find((device) => device.kind === 'audioinput');
-                        for (const track of stream.getAudioTracks()) {
-                            trackState(track).label = input?.label ?? 'Microphone';
-                            trackState(track).microphone = true;
-                            bridge.microphones.push(new WeakRef(track));
+                    return (async () => {
+                        const wanted = requestedDevice(constraints?.audio);
+                        let chosen = null;
+                        if (wanted !== null) {
+                            const match = (await inputs(devices)).find((d) => d.deviceId === wanted.id);
+                            if (match === undefined && wanted.exact) {
+                                throw overconstrained('deviceId');
+                            }
+                            chosen = match?.deviceId ?? null;
                         }
+                        const stream = await nativeGetUserMedia.call(devices, constraints);
+                        const list = await inputs(devices);
+                        /* The default is listed first. */
+                        const device = list.find((d) => d.deviceId === chosen) ?? list[0];
+                        const applied = [];
+                        for (const track of stream.getAudioTracks()) {
+                            const state = trackState(track);
+                            state.label = device?.label ?? 'Microphone';
+                            state.deviceId = device?.deviceId ?? 'default';
+                            state.microphone = true;
+                            bridge.microphones.push(new WeakRef(track));
+                            if (chosen !== null) {
+                                applied.push(new Promise((resolve) =>
+                                    bridge.pendingDevices.set(track.id, { device: chosen, resolve })));
+                            }
+                        }
+                        /* Until the library switched capture to it (or gave up). */
+                        await Promise.race([Promise.all(applied), new Promise((r) => setTimeout(r, 1000))]);
                         return stream;
-                    });
+                    })();
                 }, 'getUserMedia'),
+            });
+
+            const hidden = (info) => {
+                const copy = Object.create(Object.getPrototypeOf(info));
+                for (const [name, value] of [['deviceId', ''], ['kind', info.kind], ['label', ''], ['groupId', '']]) {
+                    Object.defineProperty(copy, name, { value, enumerable: true });
+                }
+                Object.defineProperty(copy, 'toJSON', {
+                    value: mask(function toJSON() {
+                        return { deviceId: '', kind: this.kind, label: '', groupId: '' };
+                    }, 'toJSON'),
+                });
+                return copy;
+            };
+            Object.defineProperty(MediaDevices.prototype, 'enumerateDevices', {
+                configurable: true, enumerable: true, writable: true,
+                value: mask(async function enumerateDevices() {
+                    const list = await nativeEnumerate.call(this);
+                    let granted = false;
+                    try {
+                        granted = (await navigator.permissions.query({ name: 'microphone' })).state === 'granted';
+                    } catch (e) {
+                        granted = false;
+                    }
+                    if (granted) {
+                        return list;
+                    }
+                    /* One entry per kind, without id or label. */
+                    const seen = new Set();
+                    return list.filter((d) => !seen.has(d.kind) && seen.add(d.kind)).map(hidden);
+                }, 'enumerateDevices'),
             });
         }
     }

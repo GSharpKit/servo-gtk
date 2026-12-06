@@ -293,6 +293,43 @@ typedef void (*ServoGtkPrintResultCallback) (
 gboolean servo_gtk_init(const gchar *data_dir);
 
 /**
+ * servo_gtk_get_microphones:
+ *
+ * The audio inputs pages can use, by id: what pages see as `deviceId` in
+ * `enumerateDevices()`. The id is stable across runs and opaque. The system's
+ * default input comes first. The list follows devices being plugged in and
+ * out.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the ids; free with
+ *   g_strfreev(). Empty without GStreamer.
+ */
+gchar **servo_gtk_get_microphones(void);
+
+/**
+ * servo_gtk_get_microphone_label:
+ * @id: an id from servo_gtk_get_microphones()
+ *
+ * Returns: (transfer full) (nullable): the input's human-readable name, or
+ *   %NULL if there is no such input
+ */
+gchar *servo_gtk_get_microphone_label(const gchar *id);
+
+/**
+ * servo_gtk_set_microphone:
+ * @id: (nullable): an id from servo_gtk_get_microphones(), or %NULL for the
+ *   system's default
+ * @exclusive: %TRUE to give pages only this input
+ *
+ * Chooses the input pages record from. Not exclusive, it is the default:
+ * used unless a page asks for another one with
+ * `getUserMedia({audio: {deviceId}})`. Exclusive, pages only see this input
+ * and always get it, whatever they ask for. An input that is unplugged falls
+ * back to the system's default until it returns. Takes effect at once, also
+ * for a recording under way.
+ */
+void servo_gtk_set_microphone(const gchar *id, gboolean exclusive);
+
+/**
  * servo_gtk_release:
  *
  * Undoes one servo_gtk_init(). The last one shuts Servo down, which writes the
