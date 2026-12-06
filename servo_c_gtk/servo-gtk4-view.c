@@ -86,6 +86,10 @@ struct _ServoGtkWebViewPrivate {
     gboolean       is_loading;
     /* The page holds a live microphone track. */
     gboolean       microphone_active;
+    /* When the frame clock last ticked, and the timer that spins Servo when
+     * it stops (see servo_gtk_web_view_spin_fallback). */
+    gint64         last_tick;
+    guint          spin_fallback_id;
     /* Last pointer position, because GtkEventControllerScroll does not carry
      * one and Servo scrolls whatever sits under the given point. */
     gdouble        pointer_x;
@@ -857,7 +861,33 @@ servo_gtk_web_view_tick(GtkWidget     *widget,
     (void) frame_clock;
     (void) user_data;
 
+    self->priv->last_tick = g_get_monotonic_time();
     if (self->servo != NULL) {
+        servo_webview_spin(self->servo);
+    }
+
+    return G_SOURCE_CONTINUE;
+}
+
+/* The frame clock counts as stopped after this long without a tick. */
+#define SERVO_GTK_SPIN_FALLBACK_MS 50
+#define SERVO_GTK_TICK_STALE_US    (100 * G_TIME_SPAN_MILLISECOND)
+
+/*
+ * Spin Servo when the frame clock does not. The compositor stops sending
+ * frames to a window it does not show -- most of all while the screen is
+ * locked -- and without spins Servo's embedder loop stands still: script
+ * results, permission prompts and the AudioWorklet emulation's audio wait
+ * until the screen is unlocked, and a recording loses what does not fit in
+ * the meantime. A page has to keep working while nobody looks at it.
+ */
+static gboolean
+servo_gtk_web_view_spin_fallback(gpointer user_data)
+{
+    ServoGtkWebView *self = SERVO_GTK_WEB_VIEW(user_data);
+
+    if (self->servo != NULL &&
+        g_get_monotonic_time() - self->priv->last_tick > SERVO_GTK_TICK_STALE_US) {
         servo_webview_spin(self->servo);
     }
 
@@ -1115,6 +1145,11 @@ servo_gtk_web_view_dispose(GObject *object)
     if (self->tick_id != 0) {
         gtk_widget_remove_tick_callback(GTK_WIDGET(self), self->tick_id);
         self->tick_id = 0;
+    }
+
+    if (self->priv != NULL && self->priv->spin_fallback_id != 0) {
+        g_source_remove(self->priv->spin_fallback_id);
+        self->priv->spin_fallback_id = 0;
     }
 
     if (self->priv != NULL) {
@@ -2034,6 +2069,8 @@ servo_gtk_web_view_init(ServoGtkWebView *self)
                                    G_ACTION_GROUP(self->priv->context_actions));
 
     self->tick_id = gtk_widget_add_tick_callback(widget, servo_gtk_web_view_tick, NULL, NULL);
+    self->priv->spin_fallback_id =
+        g_timeout_add(SERVO_GTK_SPIN_FALLBACK_MS, servo_gtk_web_view_spin_fallback, self);
     servo_gtk_live_views = g_slist_prepend(servo_gtk_live_views, self);
 }
 
