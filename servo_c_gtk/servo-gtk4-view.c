@@ -2,6 +2,7 @@
 
 #include "servo-webview.h"
 #include "servo-gtk-permission-request-private.h"
+#include "servo-gtk-microphone-private.h"
 
 #include <gdk/gdkkeysyms.h>
 #include <math.h>
@@ -2287,6 +2288,10 @@ servo_gtk_init(const gchar *data_dir)
     }
 
     servo_gtk_init_count++;
+    if (servo_gtk_init_count == 1) {
+        /* Pages only read it once the user allowed them to. */
+        servo_gtk_microphone_start_providing();
+    }
     return TRUE;
 }
 
@@ -2296,6 +2301,9 @@ servo_gtk_release(void)
     g_return_if_fail(servo_gtk_init_count > 0);
 
     servo_gtk_init_count--;
+    if (servo_gtk_init_count == 0) {
+        servo_gtk_microphone_stop_providing();
+    }
     servo_webview_release_engine();
 }
 

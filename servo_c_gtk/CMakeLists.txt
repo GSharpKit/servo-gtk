@@ -36,6 +36,15 @@ pkg_check_modules(GTK4 REQUIRED gtk4)
 # without either, servo_gtk_web_view_can_print() reports FALSE.
 pkg_check_modules(GTK3_UNIX_PRINT QUIET gtk+-unix-print-3.0)
 pkg_check_modules(GTK4_UNIX_PRINT QUIET gtk4-unix-print)
+# The microphone pages get (servo-gtk-microphone.c) is captured with
+# GStreamer. Optional: without it the libraries build as before and pages get
+# no microphone.
+pkg_check_modules(GSTREAMER QUIET gstreamer-1.0 gstreamer-app-1.0)
+if(GSTREAMER_FOUND)
+    message(STATUS "GStreamer ${GSTREAMER_gstreamer-1.0_VERSION}: pages get the system microphone")
+else()
+    message(STATUS "GStreamer not found: pages get no microphone")
+endif()
 if(BUILD_GIR)
     pkg_check_modules(GOBJECT_INTROSPECTION REQUIRED gobject-introspection-1.0)
 endif()
@@ -362,6 +371,13 @@ function(add_servo_gtk_library)
     # Printing backend for servo_gtk_web_view_print_pdf(). Kept PRIVATE: the
     # public header exposes only plain C types, so consumers do not need these
     # flags and the .pc file gains no new Requires.
+    if(GSTREAMER_FOUND)
+        target_include_directories(${lib} PRIVATE ${GSTREAMER_INCLUDE_DIRS})
+        target_link_directories(${lib} PRIVATE ${GSTREAMER_LIBRARY_DIRS})
+        target_link_libraries(${lib} PRIVATE ${GSTREAMER_LIBRARIES})
+        target_compile_definitions(${lib} PRIVATE HAVE_GSTREAMER)
+    endif()
+
     if(${ARG_GTK_PREFIX}_UNIX_PRINT_FOUND)
         target_include_directories(${lib} PRIVATE ${${ARG_GTK_PREFIX}_UNIX_PRINT_INCLUDE_DIRS})
         target_link_libraries(${lib} PRIVATE ${${ARG_GTK_PREFIX}_UNIX_PRINT_LIBRARIES})
@@ -584,6 +600,7 @@ add_servo_gtk_library(
         GTK_PKG     gtk+-3.0
         GIR_INCLUDE Gtk-3.0
         SOURCES     servo-gtk3-view.c servo-gtk-pdf-server.c servo-gtk-permission-request.c
+                    servo-gtk-microphone.c
         HEADERS     servo-gtk3-view.h servo-gtk-pdf-server.h servo-gtk-permission-request.h
 )
 
@@ -594,6 +611,7 @@ add_servo_gtk_library(
         GTK_PKG     gtk4
         GIR_INCLUDE Gtk-4.0
         SOURCES     servo-gtk4-view.c servo-gtk-pdf-server.c servo-gtk-permission-request.c
+                    servo-gtk-microphone.c
         HEADERS     servo-gtk4-view.h servo-gtk-pdf-server.h servo-gtk-permission-request.h
 )
 
