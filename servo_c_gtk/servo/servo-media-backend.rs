@@ -488,8 +488,15 @@ impl ReaderState {
     }
 }
 
+/// A block of explicit zeros. Not `Block::default()`: that is a "silent"
+/// block without samples, and servo-media's AnalyserNode skips those without
+/// clearing its slot -- it would keep showing audio from 256 blocks ago.
+fn zeros() -> Block {
+    Block::for_channels_explicit(1)
+}
+
 /// Feeds a `MediaStreamAudioSourceNode` from the host microphone, one render
-/// quantum per pull; silence while too little has arrived.
+/// quantum per pull; zeros while too little has arrived.
 struct HostInputReader {
     queue: Arc<ReaderQueue>,
 }
@@ -498,7 +505,7 @@ impl AudioStreamReader for HostInputReader {
     fn pull(&self) -> Block {
         let mut state = self.queue.lock();
         if !state.started || state.samples.len() < FRAMES_PER_BLOCK_USIZE {
-            return Block::default();
+            return zeros();
         }
         Block::for_vec(state.samples.drain(..FRAMES_PER_BLOCK_USIZE).collect())
     }
@@ -534,7 +541,7 @@ struct SilentReader;
 
 impl AudioStreamReader for SilentReader {
     fn pull(&self) -> Block {
-        Block::default()
+        zeros()
     }
     fn start(&self) {}
     fn stop(&self) {}
