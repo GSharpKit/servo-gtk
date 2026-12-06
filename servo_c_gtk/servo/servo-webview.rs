@@ -80,6 +80,11 @@ mod file_picker;
 
 use file_picker::ServoFilePicker;
 
+/// Our servo-media backend: a running Web Audio clock and a microphone the
+/// host feeds. See the module docs.
+#[path = "servo-media-backend.rs"]
+mod media_backend;
+
 /// Called once per rendered frame with a tightly-packed RGBA8 buffer.
 ///
 /// The pointer is only valid for the duration of the call; the host **must**
@@ -676,6 +681,8 @@ fn shared_servo() -> Option<Servo> {
                 config_dir: DATA_DIRECTORY.with(|dir| dir.borrow().clone()),
                 ..Opts::default()
             };
+            // Before the build, which would otherwise install the dummy.
+            media_backend::install();
             let servo = ServoBuilder::default()
                 .opts(opts)
                 .preferences(experimental_preferences())

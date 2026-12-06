@@ -305,6 +305,38 @@ void servo_file_picker_submit(ServoFilePicker    *picker,
                               size_t              n_paths);
 void servo_file_picker_dismiss(ServoFilePicker *picker);
 
+/*
+ * Microphone. Process-wide, like Servo itself: one input shared by every web
+ * view. Without a provider pages get no microphone. With one,
+ * getUserMedia({audio: true}) gives them an audio track carrying what the
+ * host pushes, and enumerateDevices() lists one audio input named `label`.
+ *
+ * Servo grants getUserMedia without asking anybody, so a host that registers
+ * a provider answers for consent: capture only what the user agreed to, and
+ * show that the microphone is in use.
+ */
+
+/* `active` is true when a page starts reading the microphone and false when
+ * the last one stops: start and stop capturing accordingly. Called on Servo's
+ * audio thread, not the main thread. */
+typedef void (*ServoAudioInputActiveCallback)(bool active, void *user_data);
+
+/* Become the microphone (`label` UTF-8, NULL for "Microphone"), or stop being
+ * it with a NULL `callback`. If a page is already reading, `callback` is told
+ * right away. */
+void servo_audio_input_set_provider(const char                   *label,
+                                    ServoAudioInputActiveCallback callback,
+                                    void                         *user_data);
+
+/* Hand captured audio to the pages reading it: `n_frames` frames of
+ * `channels` interleaved floats (-1.0 to 1.0) at `sample_rate` Hz, mixed down
+ * to mono and resampled per AudioContext. Dropped while nobody reads. Any
+ * thread; push small chunks (10-20 ms) as they arrive. */
+void servo_audio_input_push(const float *samples,
+                            size_t       n_frames,
+                            uint32_t     channels,
+                            uint32_t     sample_rate);
+
 /* The current SERVO_LOAD_STATUS_* value; COMPLETE for a NULL handle. */
 uint32_t servo_webview_get_load_status(ServoWebViewHandle *webview);
 

@@ -51,6 +51,19 @@ log = "0.4"
 # existing handler in servo-diagnostics.rs can see. swgl's assert()s and
 # mozalloc_abort both end there.
 libc = "0.2"
+# Our own servo-media backend (servo/servo-media-backend.rs): a running Web
+# Audio clock and a host-fed microphone. Not new crates -- servo already pulls
+# all of them in -- named only to implement the backend traits. Pinned with
+# `=` to exactly what `servo` resolves: a second copy would be a distinct type
+# and the traits would no longer line up. Bump them together with `servo`.
+servo-media = "=0.8.0"
+servo-media-audio = "=0.8.0"
+servo-media-dummy = "=0.8.0"
+servo-media-player = "=0.8.0"
+servo-media-streams = "=0.8.0"
+servo-media-traits = "=0.8.0"
+servo-media-webrtc = "=0.8.0"
+servo-base = "=0.8.0"
 #primeorder = "=0.14.0-rc.14"
 
 # ==========================================================================
