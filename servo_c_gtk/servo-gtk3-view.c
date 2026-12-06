@@ -316,6 +316,8 @@ servo_gtk_web_view_on_load_status_changed(uint32_t status, gpointer user_data)
     case SERVO_LOAD_STATUS_STARTED:     event = SERVO_GTK_LOAD_STARTED;     break;
     case SERVO_LOAD_STATUS_HEAD_PARSED: event = SERVO_GTK_LOAD_HEAD_PARSED; break;
     case SERVO_LOAD_STATUS_COMPLETE:    event = SERVO_GTK_LOAD_FINISHED;    break;
+    /* A stopped load is over too, like WebKitGTK reports it. */
+    case SERVO_LOAD_STATUS_STOPPED:     event = SERVO_GTK_LOAD_FINISHED;    break;
     default:                            return;
     }
 
@@ -1164,7 +1166,8 @@ servo_gtk_web_view_create_idle(gpointer user_data)
             servo_gtk_web_view_on_context_menu_hidden, self);
         /* A new web view starts out loading its first page, so Servo never
          * reports that STARTED as a change; report it from here. */
-        if (servo_webview_get_load_status(self->servo) != SERVO_LOAD_STATUS_COMPLETE) {
+        if (servo_webview_get_load_status(self->servo) == SERVO_LOAD_STATUS_STARTED ||
+            servo_webview_get_load_status(self->servo) == SERVO_LOAD_STATUS_HEAD_PARSED) {
             servo_gtk_web_view_on_load_status_changed(
                 servo_webview_get_load_status(self->servo), self);
         }

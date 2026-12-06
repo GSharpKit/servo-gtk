@@ -73,7 +73,7 @@ impl SwglRenderingContext {
     /// drags in libEGL, the vendor GL driver, gbm, drm, gallium and LLVM on a
     /// machine that is supposed to need no GL at all. We do not provide one
     /// (see [`RenderingContext::connection`]'s default), and `servo-paint`
-    /// 0.7.0 accepts that: it logs a warning and disables only WebGL.
+    /// 0.7.0 and later accept that: it logs a warning and disables only WebGL.
     pub fn new(size: PhysicalSize<u32>) -> Result<Self, Error> {
         if size.width == 0 || size.height == 0 {
             log::error!("Unable to create SwglRenderingContext with size under 1x1 ({size:?})");

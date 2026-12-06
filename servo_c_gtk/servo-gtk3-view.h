@@ -46,7 +46,8 @@ typedef struct ServoWebViewHandle ServoWebViewHandle;
  *   `<body>` now exists in the DOM
  * @SERVO_GTK_LOAD_FINISHED: the page and all its subresources (images,
  *   stylesheets, scripts) have loaded, i.e. `document.readyState` is
- *   `"complete"`
+ *   `"complete"`; also reported when a load is stopped,
+ *   for instance by the page calling `window.stop()`
  *
  * The stages of a page load, reported by #ServoGtkWebView::load-changed.
  */

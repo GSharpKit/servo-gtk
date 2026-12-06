@@ -173,7 +173,8 @@ void servo_webview_set_url_changed_callback(ServoWebViewHandle     *webview,
 enum {
     SERVO_LOAD_STATUS_STARTED     = 0, /* navigation began, headers not parsed */
     SERVO_LOAD_STATUS_HEAD_PARSED = 1, /* <head> parsed, <body> exists */
-    SERVO_LOAD_STATUS_COMPLETE    = 2  /* document and subresources loaded */
+    SERVO_LOAD_STATUS_COMPLETE    = 2, /* document and subresources loaded */
+    SERVO_LOAD_STATUS_STOPPED     = 3  /* load stopped (window.stop(), embedder) */
 };
 
 /*
@@ -287,7 +288,8 @@ typedef enum {
     SERVO_CONSOLE_WARN  = 3,
     SERVO_CONSOLE_ERROR = 4,
     SERVO_CONSOLE_TRACE = 5,
-    SERVO_CONSOLE_DIR   = 6
+    SERVO_CONSOLE_DIR   = 6,
+    SERVO_CONSOLE_TABLE = 7
 } ServoConsoleLevel;
 
 /*

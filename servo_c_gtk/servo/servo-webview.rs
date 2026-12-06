@@ -108,6 +108,7 @@ mod servo_load_status {
     pub const STARTED: u32 = 0;
     pub const HEAD_PARSED: u32 = 1;
     pub const COMPLETE: u32 = 2;
+    pub const STOPPED: u32 = 3;
 }
 
 fn load_status_to_c(status: LoadStatus) -> u32 {
@@ -115,6 +116,7 @@ fn load_status_to_c(status: LoadStatus) -> u32 {
         LoadStatus::Started => servo_load_status::STARTED,
         LoadStatus::HeadParsed => servo_load_status::HEAD_PARSED,
         LoadStatus::Complete => servo_load_status::COMPLETE,
+        LoadStatus::Stopped => servo_load_status::STOPPED,
     }
 }
 
@@ -159,6 +161,7 @@ mod servo_console {
     pub const ERROR: u32 = 4;
     pub const TRACE: u32 = 5;
     pub const DIR: u32 = 6;
+    pub const TABLE: u32 = 7;
 }
 
 struct ConsoleCallback {
@@ -407,6 +410,7 @@ impl WebViewDelegate for EmbedderDelegate {
             ConsoleLogLevel::Error => servo_console::ERROR,
             ConsoleLogLevel::Trace => servo_console::TRACE,
             ConsoleLogLevel::Dir => servo_console::DIR,
+            ConsoleLogLevel::Table => servo_console::TABLE,
         };
         // A message containing a NUL cannot be passed on; drop it rather than
         // truncating silently at the NUL.
@@ -553,16 +557,16 @@ thread_local! {
     ///
     /// A second `ServoBuilder::build()` in the same process cannot work:
     /// `Servo::new` calls `opts::initialize_options`, which is a `OnceLock`
-    /// that panics with "Already initialized" (servo-config-0.7.0/opts.rs:279),
+    /// that panics with "Already initialized" (servo-config-0.8.0/opts.rs:279),
     /// and installs the embedder `PipelineNamespace` into a thread-local that
-    /// asserts it is empty (servo-base-0.7.0/id.rs:207). Across our `extern
+    /// asserts it is empty (servo-base-0.8.0/id.rs:207). Across our `extern
     /// "C"` boundary that panic aborts the host -- so one engine per widget
     /// meant the second tab killed the application. Preferences are
     /// process-global in Servo as well (`servo_config::prefs::set`).
     ///
     /// Servo is built for this: each `WebView` gets its own painter, WebRender
     /// instance and rendering context, and dropping the last `WebView` of a
-    /// painter tears all of that down (`servo-paint-0.7.0/paint.rs:601`). Only
+    /// painter tears all of that down (`servo-paint-0.8.0/paint.rs:601`). Only
     /// the engine core -- constellation, script, network -- is shared.
     ///
     /// The instance is shut down when the last user lets go of it -- the
