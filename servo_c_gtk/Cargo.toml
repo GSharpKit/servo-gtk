@@ -205,3 +205,8 @@ servo-paint = { path = "third_party/servo-paint" }
 # a 307 further down the chain re-sent an already-closed body and showed the
 # "Servo crashed!" page (e.g. borger.dk -> NemLog-in).
 servo-script = { path = "third_party/servo-script" }
+# LOCAL PATCH -- see the `LOCAL PATCH` comment in
+# third_party/servo-media-audio/graph.rs. The Web Audio graph only rendered
+# nodes that feed a destination, so an AnalyserNode or a microphone source
+# connected to nothing further -- the usual level meter -- never ran.
+servo-media-audio = { path = "third_party/servo-media-audio" }
