@@ -170,6 +170,16 @@ void servo_gtk_web_view_load_uri(ServoGtkWebView *self, const gchar *uri);
 const gchar *servo_gtk_web_view_get_uri(ServoGtkWebView *self);
 
 /**
+ * servo_gtk_web_view_get_microphone_active:
+ * @self: a #ServoGtkWebView
+ *
+ * Whether the page uses the microphone, see #ServoGtkWebView:microphone-active.
+ *
+ * Returns: %TRUE while the page holds a live microphone track
+ */
+gboolean servo_gtk_web_view_get_microphone_active(ServoGtkWebView *self);
+
+/**
  * servo_gtk_web_view_is_loading:
  * @self: a #ServoGtkWebView
  *

@@ -127,6 +127,16 @@
         tracks: new Map(),
         /* processor errors, for the library's log */
         errors: [],
+        /* WeakRefs to the page's getUserMedia audio tracks, for the
+         * microphone indicator: one in use while any of them is live. */
+        microphones: [],
+    };
+    const microphoneInUse = () => {
+        bridge.microphones = bridge.microphones.filter((ref) => {
+            const track = ref.deref();
+            return track !== undefined && track.readyState === 'live';
+        });
+        return bridge.microphones.length > 0;
     };
     const logError = (what, error) => {
         if (bridge.errors.length < 20) {
@@ -171,6 +181,7 @@
                 const errors = bridge.errors.splice(0);
                 return JSON.stringify({
                     active: bridge.nodes.size > 0 || bridge.loads.size > 0,
+                    microphone: microphoneInUse(),
                     taps: [...bridge.nodes.keys()],
                     load,
                     tracks,
@@ -864,6 +875,9 @@
                 const copy = nativeClone.call(this);
                 const state = trackState(this);
                 trackStates.set(copy, { ...state, handlers: {}, constraints: { ...state.constraints } });
+                if (state.microphone) {
+                    bridge.microphones.push(new WeakRef(copy));
+                }
                 return copy;
             }, 'clone'),
         });
@@ -881,6 +895,8 @@
                         const input = list.find((device) => device.kind === 'audioinput');
                         for (const track of stream.getAudioTracks()) {
                             trackState(track).label = input?.label ?? 'Microphone';
+                            trackState(track).microphone = true;
+                            bridge.microphones.push(new WeakRef(track));
                         }
                         return stream;
                     });

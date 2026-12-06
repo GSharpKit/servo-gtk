@@ -16,8 +16,12 @@
 //!     the shim provides, so `registerProcessor` and friends resolve.
 //!
 //! The exchange runs every frame while a page uses worklets, every
-//! [`IDLE_INTERVAL`] while only an `AudioContext` exists (to notice
-//! `addModule()`), and not at all otherwise.
+//! [`IDLE_INTERVAL`] while only an `AudioContext` or a microphone stream
+//! exists (to notice `addModule()`, and for the microphone indicator), and not
+//! at all otherwise.
+//!
+//! It also reports whether the page holds a live microphone track, for the
+//! host's indicator ([`WorkletBridge::set_microphone_callback`]).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -30,8 +34,14 @@ use servo::{JSValue, UserScript, WebView};
 
 use crate::media_backend;
 
-/// How often an idle page is asked whether it started using a worklet.
-const IDLE_INTERVAL: Duration = Duration::from_millis(250);
+/// An exchange not answered by then is given up: the page it went to was
+/// replaced (navigation, reload) and its answer will never come.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How often an idle page is asked whether it started using a worklet, or
+/// stopped using the microphone. Short, because a worklet node gets no audio
+/// until the next exchange.
+const IDLE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// The name the shim's bridge object is registered under
 /// (`Symbol.for(KEY)`). Random per process, so pages cannot count on it.
@@ -68,8 +78,9 @@ pub(crate) struct WorkletBridge {
 
 #[derive(Default)]
 struct BridgeState {
-    /// An exchange is under way; the next waits for its answer.
-    in_flight: Cell<bool>,
+    /// An exchange is under way since then; the next waits for its answer
+    /// (or for [`EXCHANGE_TIMEOUT`]).
+    in_flight: Cell<Option<Instant>>,
     /// The page has worklet nodes, or modules loading.
     active: Cell<bool>,
     last: Cell<Option<Instant>>,
@@ -79,6 +90,11 @@ struct BridgeState {
     loads: RefCell<Vec<(u64, String)>>,
     /// Evaluated modules to report back: (id, error).
     results: RefCell<Vec<(u64, Option<String>)>>,
+    /// The page holds a live microphone track, as it last said.
+    microphone: Cell<bool>,
+    /// What the host was last told about it.
+    microphone_reported: Cell<bool>,
+    on_microphone: RefCell<Option<Box<dyn Fn(bool)>>>,
 }
 
 impl BridgeState {
@@ -97,6 +113,7 @@ impl BridgeState {
     fn reset(&self) {
         self.set_taps(HashSet::new());
         self.active.set(false);
+        self.microphone.set(false);
         self.loads.borrow_mut().clear();
         self.results.borrow_mut().clear();
     }
@@ -109,16 +126,44 @@ impl Drop for BridgeState {
 }
 
 impl WorkletBridge {
+    /// Called with `true` when the page starts holding a live microphone
+    /// track and `false` when it stops (or navigates away), from [`poll`]
+    /// (`WorkletBridge::poll`), so outside Servo's result callbacks.
+    pub(crate) fn set_microphone_callback(&self, callback: Option<Box<dyn Fn(bool)>>) {
+        *self.state.on_microphone.borrow_mut() = callback;
+    }
+
+    /// Tell the host if the page's microphone use changed.
+    fn report_microphone(&self) {
+        let state = &self.state;
+        let now = state.microphone.get();
+        if now == state.microphone_reported.get() {
+            return;
+        }
+        state.microphone_reported.set(now);
+        if let Some(callback) = state.on_microphone.borrow().as_ref() {
+            callback(now);
+        }
+    }
+
     /// Exchange with the page if it is due. Must not be called from inside a
     /// script-result callback: evaluating then would re-enter Servo's
     /// evaluator (see `SCRIPT_RESULTS` in servo-webview.rs).
     pub(crate) fn poll(&self, webview: &WebView) {
+        self.report_microphone();
         let state = &self.state;
-        if state.in_flight.get() {
-            return;
+        if let Some(since) = state.in_flight.get() {
+            if since.elapsed() < EXCHANGE_TIMEOUT {
+                return;
+            }
+            // The page is gone; start over with whatever replaced it.
+            state.reset();
+            state.in_flight.set(None);
+            self.report_microphone();
         }
         if !state.active.get() {
-            if !media_backend::audio_contexts_exist() {
+            if !media_backend::media_in_use() {
+                state.microphone.set(false);
                 return;
             }
             if state.last.get().is_some_and(|last| last.elapsed() < IDLE_INTERVAL) {
@@ -162,13 +207,13 @@ impl WorkletBridge {
              return s===undefined?null:s.exchange({payload});}})()",
             key = js_string(&KEY),
         );
-        state.in_flight.set(true);
+        state.in_flight.set(Some(Instant::now()));
         let answer = Rc::downgrade(&self.state);
         webview.evaluate_javascript(script, move |result| {
             let Some(state) = answer.upgrade() else {
                 return;
             };
-            state.in_flight.set(false);
+            state.in_flight.set(None);
             match result {
                 Ok(JSValue::String(json)) => handle_answer(&state, &json),
                 // No shim on this page (yet): nothing to say.
@@ -202,8 +247,8 @@ impl WorkletBridge {
     }
 }
 
-/// What the shim answered: `{active, taps: [id...], load: [{id, source}...],
-/// tracks: {id: {stopped, enabled}}}`.
+/// What the shim answered: `{active, microphone, taps: [id...],
+/// load: [{id, source}...], tracks: {id: {stopped, enabled}}, errors: [...]}`.
 fn handle_answer(state: &BridgeState, json: &str) {
     let Ok(answer) = serde_json::from_str::<serde_json::Value>(json) else {
         return state.reset();
@@ -211,6 +256,9 @@ fn handle_answer(state: &BridgeState, json: &str) {
     state
         .active
         .set(answer["active"].as_bool().unwrap_or(false));
+    state
+        .microphone
+        .set(answer["microphone"].as_bool().unwrap_or(false));
     let wanted = answer["taps"]
         .as_array()
         .map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_owned)).collect())

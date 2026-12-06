@@ -1380,6 +1380,35 @@ pub unsafe extern "C" fn servo_webview_set_navigation_request_callback(
         callback.map(|func| NavigationCallback { func, user_data });
 }
 
+/// Called when the page starts (`active` true) or stops holding a live
+/// microphone track -- what a browser shows as a recording indicator.
+pub type ServoMicrophoneCallback = extern "C" fn(active: bool, user_data: *mut c_void);
+
+/// Register the microphone-use callback: `true` while the page holds a live
+/// `getUserMedia` audio track, `false` once it stopped them all, navigated
+/// away or was closed. Called from `servo_webview_spin`. Pass a NULL
+/// `callback` to clear it.
+///
+/// # Safety
+/// `webview` must be a valid handle. `user_data` is stored verbatim and handed
+/// back to the callback; its lifetime is the caller's responsibility.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_webview_set_microphone_callback(
+    webview: *mut ServoWebViewHandle,
+    callback: Option<ServoMicrophoneCallback>,
+    user_data: *mut c_void,
+) {
+    let Some(handle) = (unsafe { as_handle(webview) }) else {
+        return;
+    };
+    // The handle owns the bridge, and the host keeps user_data alive for the
+    // handle's lifetime, as for every other callback.
+    let user_data = user_data as usize;
+    handle.worklet.set_microphone_callback(
+        callback.map(|callback| Box::new(move |active| callback(active, user_data as *mut c_void)) as Box<dyn Fn(bool)>),
+    );
+}
+
 /// Register the permission-request callback, invoked when the page asks for
 /// a permission. Pass a NULL `callback` to clear it; requests are then
 /// denied unseen.

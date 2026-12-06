@@ -37,6 +37,7 @@ enum {
     PROP_0,
     PROP_URI,
     PROP_IS_LOADING,
+    PROP_MICROPHONE_ACTIVE,
     N_PROPERTIES,
     /* GtkScrollable, overridden rather than installed, so these deliberately
      * sit past N_PROPERTIES and have no entry in `properties`. */
@@ -83,6 +84,8 @@ struct _ServoGtkWebViewPrivate {
     gboolean       syncing;
     /* Between SERVO_GTK_LOAD_STARTED and SERVO_GTK_LOAD_FINISHED. */
     gboolean       is_loading;
+    /* The page holds a live microphone track. */
+    gboolean       microphone_active;
     /* Last pointer position, because GtkEventControllerScroll does not carry
      * one and Servo scrolls whatever sits under the given point. */
     gdouble        pointer_x;
@@ -255,6 +258,25 @@ servo_gtk_web_view_on_url_changed(const char *url, gpointer user_data)
 
     g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_URI]);
     g_signal_emit(self, signals[URI_CHANGED], 0, self->uri);
+}
+
+/* Update "microphone-active", notifying only on an actual change. */
+static void
+servo_gtk_web_view_set_microphone_active(ServoGtkWebView *self, gboolean active)
+{
+    if (self->priv->microphone_active == active) {
+        return;
+    }
+
+    self->priv->microphone_active = active;
+    g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_MICROPHONE_ACTIVE]);
+}
+
+/* ServoMicrophoneCallback, from servo_webview_spin() on the main thread. */
+static void
+servo_gtk_web_view_on_microphone(bool active, gpointer user_data)
+{
+    servo_gtk_web_view_set_microphone_active(SERVO_GTK_WEB_VIEW(user_data), active);
 }
 
 /* Update "is-loading", notifying only on an actual change. */
@@ -1059,6 +1081,10 @@ servo_gtk_web_view_get_property(GObject    *object,
         g_value_set_boolean(value, self->priv->is_loading);
         break;
 
+    case PROP_MICROPHONE_ACTIVE:
+        g_value_set_boolean(value, self->priv->microphone_active);
+        break;
+
     case PROP_HADJUSTMENT:
         g_value_set_object(value, self->priv->hadjustment);
         break;
@@ -1246,6 +1272,7 @@ servo_gtk_web_view_on_gl_unrealize(GtkWidget *area, gpointer user_data)
         self->servo = NULL;
         servo_gtk_web_view_update_scroll_polling(self);
         servo_gtk_web_view_set_loading(self, FALSE);
+        servo_gtk_web_view_set_microphone_active(self, FALSE);
     }
 }
 
@@ -1430,6 +1457,8 @@ servo_gtk_web_view_ensure_servo(ServoGtkWebView *self, gint width, gint height)
         self->servo, servo_gtk_web_view_on_file_picker, self);
     servo_webview_set_permission_request_callback(
         self->servo, servo_gtk_web_view_on_permission_request, self);
+    servo_webview_set_microphone_callback(
+        self->servo, servo_gtk_web_view_on_microphone, self);
     if (g_getenv("SERVO_GTK_CONSOLE") != NULL) {
         servo_webview_set_console_message_callback(
             self->servo, servo_gtk_web_view_on_console_message, self);
@@ -1768,6 +1797,23 @@ servo_gtk_web_view_class_init(ServoGtkWebViewClass *klass)
             G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS
         );
 
+    /**
+     * ServoGtkWebView:microphone-active:
+     *
+     * Whether the page uses the microphone: %TRUE while it holds a live
+     * `getUserMedia()` audio track, as a browser shows with a recording
+     * indicator. Show it to the user. It turns %FALSE once the page stopped
+     * its tracks, navigated away, or the engine shut the web view down.
+     */
+    properties[PROP_MICROPHONE_ACTIVE] =
+        g_param_spec_boolean(
+            "microphone-active",
+            "Microphone active",
+            "Whether the page uses the microphone",
+            FALSE,
+            G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS
+        );
+
     g_object_class_install_properties(object_class, N_PROPERTIES, properties);
 
     /* GtkScrollable: implementing it is what lets the widget simply be dropped
@@ -2015,6 +2061,14 @@ servo_gtk_web_view_load_uri(ServoGtkWebView *self, const gchar *uri)
     }
 
     g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_URI]);
+}
+
+gboolean
+servo_gtk_web_view_get_microphone_active(ServoGtkWebView *self)
+{
+    g_return_val_if_fail(SERVO_GTK_IS_WEB_VIEW(self), FALSE);
+
+    return self->priv->microphone_active;
 }
 
 const gchar *

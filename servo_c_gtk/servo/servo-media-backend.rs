@@ -555,12 +555,12 @@ pub(crate) fn drain_tap(id: &str) -> Option<Vec<Vec<f32>>> {
 /// Every `AudioContext` created so far, to tell whether any is alive.
 static CONTEXTS: Mutex<Vec<Weak<Mutex<AudioContext>>>> = Mutex::new(Vec::new());
 
-/// Whether any `AudioContext` exists in the process -- without one no page
-/// can use an AudioWorklet.
-pub(crate) fn audio_contexts_exist() -> bool {
+/// Whether any page might be using media the AudioWorklet bridge has to
+/// follow: an `AudioContext`, or a `getUserMedia` microphone stream.
+pub(crate) fn media_in_use() -> bool {
     let mut contexts = CONTEXTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     contexts.retain(|context| context.strong_count() > 0);
-    !contexts.is_empty()
+    !contexts.is_empty() || !input().streams.is_empty()
 }
 
 // ==========================================================================

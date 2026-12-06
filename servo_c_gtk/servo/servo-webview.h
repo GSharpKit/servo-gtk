@@ -339,6 +339,15 @@ void servo_webview_set_permission_request_callback(ServoWebViewHandle           
                                                    ServoPermissionRequestCallback callback,
                                                    void                          *user_data);
 
+/* Microphone indicator: `active` is true while the page holds a live
+ * getUserMedia audio track, false once it stopped them all, navigated away or
+ * was closed. Called from servo_webview_spin(). */
+typedef void (*ServoMicrophoneCallback)(bool active, void *user_data);
+
+void servo_webview_set_microphone_callback(ServoWebViewHandle     *webview,
+                                           ServoMicrophoneCallback callback,
+                                           void                   *user_data);
+
 /* The SERVO_PERMISSION_* feature asked for. */
 uint32_t    servo_permission_request_get_feature(const ServoPermissionRequest *request);
 /* The asking page's URL (UTF-8), or NULL; valid until answered. Show the

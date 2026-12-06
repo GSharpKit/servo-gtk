@@ -179,6 +179,14 @@ void servo_file_picker_submit(ServoFilePicker *picker, const char *const *paths,
 void servo_file_picker_dismiss(ServoFilePicker *picker) { (void) picker; }
 
 void
+servo_webview_set_microphone_callback(ServoWebViewHandle     *webview,
+                                      ServoMicrophoneCallback callback,
+                                      void                   *user_data)
+{
+    (void) webview; (void) callback; (void) user_data;
+}
+
+void
 servo_webview_set_console_message_callback(ServoWebViewHandle         *webview,
                                            ServoConsoleMessageCallback callback,
                                            void                       *user_data)

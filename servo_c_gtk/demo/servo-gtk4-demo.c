@@ -518,6 +518,29 @@ on_web_view_load_changed(ServoGtkWebView *web_view, ServoGtkLoadEvent load_event
 }
 
 /* The web view navigated to a new URL: print it and reflect it in the tab. */
+
+/* The tab label: the page's title, with a microphone while the page uses
+ * it -- the indicator a browser shows. */
+static void
+tab_update_label(DemoTab *tab, ServoGtkWebView *web_view)
+{
+    const gchar *uri = servo_gtk_web_view_get_uri(web_view);
+    gchar       *title;
+    gchar       *text;
+
+    if (tab->tab_label == NULL || uri == NULL) {
+        return;
+    }
+    title = tab_title_for_uri(uri);
+    text = servo_gtk_web_view_get_microphone_active(web_view)
+               ? g_strconcat("\U0001F3A4 ", title, NULL)
+               : g_strdup(title);
+    gtk_label_set_text(GTK_LABEL(tab->tab_label), text);
+    gtk_widget_set_tooltip_text(tab->tab_label, uri);
+    g_free(text);
+    g_free(title);
+}
+
 static void
 on_web_view_uri_changed(ServoGtkWebView *web_view, const gchar *uri, gpointer user_data)
 {
@@ -534,13 +557,19 @@ on_web_view_uri_changed(ServoGtkWebView *web_view, const gchar *uri, gpointer us
     if (tab->url_entry != NULL) {
         gtk_editable_set_text(GTK_EDITABLE(tab->url_entry), uri);
     }
-    if (tab->tab_label != NULL) {
-        gchar *title = tab_title_for_uri(uri);
+    tab_update_label(tab, web_view);
+}
 
-        gtk_label_set_text(GTK_LABEL(tab->tab_label), title);
-        gtk_widget_set_tooltip_text(tab->tab_label, uri);
-        g_free(title);
-    }
+/* The page started or stopped using the microphone: mark the tab. */
+static void
+on_web_view_microphone_active(GObject *object, GParamSpec *pspec, gpointer data)
+{
+    DemoTab *tab = data;
+
+    (void) pspec;
+    g_print("tab %u: microphone %s\n", tab->id,
+            servo_gtk_web_view_get_microphone_active(SERVO_GTK_WEB_VIEW(object)) ? "in use" : "released");
+    tab_update_label(tab, SERVO_GTK_WEB_VIEW(object));
 }
 
 /* ------------------------------------------------------------------------
@@ -705,6 +734,8 @@ add_tab(DemoWindow *win, const gchar *uri)
 
     /* Print and reflect URL changes reported by Servo (navigation, redirects). */
     g_signal_connect(web_view, "uri-changed", G_CALLBACK(on_web_view_uri_changed), tab);
+    g_signal_connect(web_view, "notify::microphone-active",
+                     G_CALLBACK(on_web_view_microphone_active), tab);
     g_signal_connect(web_view, "load-changed", G_CALLBACK(on_web_view_load_changed), tab);
     g_signal_connect(web_view, "decide-navigation",
                      G_CALLBACK(on_web_view_decide_navigation), tab);
