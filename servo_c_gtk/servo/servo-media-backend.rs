@@ -29,9 +29,10 @@
 //! page has started (or stopped) reading the microphone; capturing before
 //! that, or without asking the user, is the host's responsibility to avoid.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once, Weak};
 use std::time::{Duration, Instant};
 
@@ -104,11 +105,17 @@ impl Backend for HostMediaBackend {
         DummyBackend.create_stream_output()
     }
 
+    /// The stream of a `MediaStreamAudioDestinationNode`. Its socket carries
+    /// the stream id, so the node's sink can be tapped (see [`Tap`]).
     fn create_stream_and_socket(
         &self,
         ty: MediaStreamType,
     ) -> (Box<dyn MediaSocket>, MediaStreamId) {
-        DummyBackend.create_stream_and_socket(ty)
+        if ty != MediaStreamType::Audio {
+            return DummyBackend.create_stream_and_socket(ty);
+        }
+        let id = register_stream(Arc::new(Mutex::new(SocketStream { id: None })));
+        (Box::new(TapSocket { id }), id)
     }
 
     /// A stream carrying the host's microphone, or `None` -- no audio track
@@ -118,7 +125,7 @@ impl Backend for HostMediaBackend {
             return None;
         }
         let id = register_stream(Arc::new(Mutex::new(HostInputStream { id: None })));
-        input().streams.insert(id);
+        input().streams.insert(id.id().to_string(), Arc::new(TrackState::default()));
         Some(id)
     }
 
@@ -135,12 +142,16 @@ impl Backend for HostMediaBackend {
         // own bookkeeping, which this one does not need.
         let (sender, _) = std::sync::mpsc::channel();
         let sender = Arc::new(Mutex::new(sender));
-        Ok(Arc::new(Mutex::new(AudioContext::new::<Self>(
+        let context = Arc::new(Mutex::new(AudioContext::new::<Self>(
             0,
             &ClientContextId::build(1, 1),
             sender,
             options,
-        )?)))
+        )?));
+        let mut contexts = CONTEXTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        contexts.retain(|context| context.strong_count() > 0);
+        contexts.push(Arc::downgrade(&context));
+        Ok(context)
     }
 
     fn create_webrtc(&self, signaller: Box<dyn WebRtcSignaller>) -> WebRtcController {
@@ -175,10 +186,10 @@ impl AudioBackend for HostMediaBackend {
         sample_rate: f32,
     ) -> Result<Box<dyn AudioStreamReader + Send>, AudioSinkError> {
         let mut input = input();
-        if !input.streams.contains(&id) {
+        let Some(track) = input.streams.get(&id.id().to_string()).cloned() else {
             return Ok(Box::new(SilentReader));
-        }
-        let queue = Arc::new(ReaderQueue::new(sample_rate));
+        };
+        let queue = Arc::new(ReaderQueue::new(sample_rate, track));
         input.readers.push(Arc::downgrade(&queue));
         Ok(Box::new(HostInputReader { queue }))
     }
@@ -222,10 +233,49 @@ impl MediaStream for HostInputStream {
     }
 }
 
+/// The stream of a `MediaStreamAudioDestinationNode`.
+struct SocketStream {
+    id: Option<MediaStreamId>,
+}
+
+impl MediaStream for SocketStream {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_mut_any(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn set_id(&mut self, id: MediaStreamId) {
+        self.id = Some(id);
+    }
+    fn ty(&self) -> MediaStreamType {
+        MediaStreamType::Audio
+    }
+}
+
+impl Drop for SocketStream {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            unregister_stream(&id);
+        }
+    }
+}
+
+/// Hands a destination node's stream id to its sink, see [`ClockSink::init_stream`].
+struct TapSocket {
+    id: MediaStreamId,
+}
+
+impl MediaSocket for TapSocket {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 impl Drop for HostInputStream {
     fn drop(&mut self) {
         if let Some(id) = self.id {
-            input().streams.remove(&id);
+            input().streams.remove(&id.id().to_string());
             unregister_stream(&id);
         }
     }
@@ -256,6 +306,9 @@ const TICK: Duration = Duration::from_millis(5);
 /// sends `SinkNeedData` while it is playing.
 pub(crate) struct ClockSink {
     clock: Arc<Mutex<Clock>>,
+    /// Set for the sink of a `MediaStreamAudioDestinationNode`: where its
+    /// audio goes instead of being discarded.
+    tap: Mutex<Option<Arc<Tap>>>,
 }
 
 struct Clock {
@@ -291,6 +344,7 @@ impl ClockSink {
                 pushed: 0,
                 started: None,
             })),
+            tap: Mutex::new(None),
         }
     }
 
@@ -336,9 +390,22 @@ impl AudioSink for ClockSink {
             .map_err(|error| AudioSinkError::Backend(error.to_string()))
     }
 
-    /// The sink of a `MediaStreamAudioDestinationNode`. Its audio is
-    /// discarded, like everything rendered here for now.
-    fn init_stream(&self, _: u8, _: f32, _: Box<dyn MediaSocket>) -> Result<(), AudioSinkError> {
+    /// The sink of a `MediaStreamAudioDestinationNode`: its audio can be
+    /// tapped by stream id, see [`Tap`].
+    fn init_stream(
+        &self,
+        _: u8,
+        _: f32,
+        socket: Box<dyn MediaSocket>,
+    ) -> Result<(), AudioSinkError> {
+        if let Some(socket) = socket.as_any().downcast_ref::<TapSocket>() {
+            let tap = Arc::new(Tap::default());
+            let key = socket.id.id().to_string();
+            let mut taps = taps();
+            taps.retain(|_, tap| tap.strong_count() > 0);
+            taps.insert(key, Arc::downgrade(&tap));
+            *self.tap.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tap);
+        }
         Ok(())
     }
 
@@ -360,13 +427,140 @@ impl AudioSink for ClockSink {
         self.clock().has_enough_data(Instant::now())
     }
 
-    fn push_data(&self, _chunk: Chunk) -> Result<(), AudioSinkError> {
-        self.clock().pushed += FRAMES_PER_BLOCK_USIZE as u64;
+    fn push_data(&self, chunk: Chunk) -> Result<(), AudioSinkError> {
+        let tap = self.tap.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        match tap {
+            // A destination node's sink is driven by the graph, not paced.
+            Some(tap) => tap.push(chunk),
+            None => self.clock().pushed += FRAMES_PER_BLOCK_USIZE as u64,
+        }
         Ok(())
     }
 
     /// Only offline contexts end; a real-time one never calls it.
     fn set_eos_callback(&self, _: SinkEosCallback) {}
+}
+
+// ==========================================================================
+// Taps
+// ==========================================================================
+
+/// At most this much tapped audio waits to be collected; the oldest is
+/// dropped beyond it. Generous on purpose: the AudioWorklet emulation runs on
+/// the page's main thread, so a page busy for a while (a heavy render, a long
+/// task) must not lose what was recorded meanwhile -- in a browser the
+/// worklet's own thread would have kept it. 30 s is ~11 MB for stereo.
+const MAX_TAPPED_SECONDS: usize = 30;
+
+/// The audio reaching one `MediaStreamAudioDestinationNode`, kept -- while
+/// someone asked for it with [`set_tap_wanted`] -- until [`drain_tap`]
+/// collects it. This is how the AudioWorklet emulation
+/// (servo-audio-worklet.rs) reads what the graph feeds a worklet node.
+#[derive(Default)]
+struct Tap {
+    inner: Mutex<TapState>,
+}
+
+#[derive(Default)]
+struct TapState {
+    wanted: bool,
+    /// One queue per channel.
+    channels: Vec<VecDeque<f32>>,
+    /// Audio was dropped since it was last collected; warned once per gap.
+    dropping: bool,
+}
+
+impl Tap {
+    fn lock(&self) -> MutexGuard<'_, TapState> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn push(&self, chunk: Chunk) {
+        let mut state = self.lock();
+        if !state.wanted {
+            return;
+        }
+        let Some(block) = chunk.blocks.first() else {
+            return;
+        };
+        let count = usize::from(block.chan_count()).max(1);
+        if state.channels.len() != count {
+            state.channels = vec![VecDeque::new(); count];
+        }
+        let mut dropped = false;
+        for (index, queue) in state.channels.iter_mut().enumerate() {
+            if block.is_silence() {
+                queue.extend(std::iter::repeat_n(0., FRAMES_PER_BLOCK_USIZE));
+            } else {
+                queue.extend(block.data_chan(index as u8).iter().copied());
+            }
+            // 48 kHz is the most a context runs at in practice.
+            let max = MAX_TAPPED_SECONDS * 48_000;
+            if queue.len() > max {
+                let excess = queue.len() - max;
+                queue.drain(..excess);
+                dropped = true;
+            }
+        }
+        if dropped && !state.dropping {
+            log::warn!(
+                "AudioWorklet: the page has not collected its audio for over {MAX_TAPPED_SECONDS} s; \
+                 dropping the oldest"
+            );
+        }
+        state.dropping = dropped;
+    }
+}
+
+fn taps() -> MutexGuard<'static, HashMap<String, Weak<Tap>>> {
+    static TAPS: LazyLock<Mutex<HashMap<String, Weak<Tap>>>> = LazyLock::new(Default::default);
+    TAPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn tap(id: &str) -> Option<Arc<Tap>> {
+    taps().get(id).and_then(Weak::upgrade)
+}
+
+/// Start or stop keeping the audio of the destination node whose stream
+/// (track) id is `id`. Returns whether such a node exists.
+pub(crate) fn set_tap_wanted(id: &str, wanted: bool) -> bool {
+    let Some(tap) = tap(id) else {
+        return false;
+    };
+    let mut state = tap.lock();
+    state.wanted = wanted;
+    if !wanted {
+        state.channels.clear();
+    }
+    true
+}
+
+/// Take what the destination node `id` received since the last call, one
+/// vector per channel, or `None` if it is gone. Every channel has the same
+/// length, a multiple of one render quantum.
+pub(crate) fn drain_tap(id: &str) -> Option<Vec<Vec<f32>>> {
+    let tap = tap(id)?;
+    let mut state = tap.lock();
+    let frames = state.channels.iter().map(VecDeque::len).min().unwrap_or(0);
+    let frames = frames - frames % FRAMES_PER_BLOCK_USIZE;
+    Some(
+        state
+            .channels
+            .iter_mut()
+            .map(|queue| queue.drain(..frames).collect())
+            .collect(),
+    )
+}
+
+/// Every `AudioContext` created so far, to tell whether any is alive.
+static CONTEXTS: Mutex<Vec<Weak<Mutex<AudioContext>>>> = Mutex::new(Vec::new());
+
+/// Whether any `AudioContext` exists in the process -- without one no page
+/// can use an AudioWorklet.
+pub(crate) fn audio_contexts_exist() -> bool {
+    let mut contexts = CONTEXTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    contexts.retain(|context| context.strong_count() > 0);
+    !contexts.is_empty()
 }
 
 // ==========================================================================
@@ -395,8 +589,9 @@ unsafe impl Send for Provider {}
 #[derive(Default)]
 struct HostInput {
     provider: Option<Provider>,
-    /// Our `getUserMedia` streams, so readers of them can be told apart.
-    streams: HashSet<MediaStreamId>,
+    /// Our `getUserMedia` streams by track id, so readers of them can be told
+    /// apart, with what the page did to the track.
+    streams: HashMap<String, Arc<TrackState>>,
     /// Every reader of one of them; dead ones are pruned as they are met.
     readers: Vec<Weak<ReaderQueue>>,
     /// Whether the provider was last told the microphone is in use.
@@ -417,7 +612,7 @@ impl HostInput {
             .readers
             .iter()
             .filter_map(Weak::upgrade)
-            .any(|reader| reader.lock().started);
+            .any(|reader| reader.lock().started && !reader.track.stopped.load(Ordering::Relaxed));
         if active == self.active {
             return None;
         }
@@ -443,9 +638,19 @@ fn notify_activity() {
     }
 }
 
+/// What the page did to a microphone track: `stop()` and `enabled`. The
+/// engine's MediaStreamTrack has neither; the page shim
+/// (servo-audio-worklet.js) reports them, see [`set_track_state`].
+#[derive(Default)]
+struct TrackState {
+    stopped: AtomicBool,
+    disabled: AtomicBool,
+}
+
 /// One reader's queue: microphone audio resampled to its context's rate.
 struct ReaderQueue {
     inner: Mutex<ReaderState>,
+    track: Arc<TrackState>,
 }
 
 struct ReaderState {
@@ -456,8 +661,9 @@ struct ReaderState {
 }
 
 impl ReaderQueue {
-    fn new(sample_rate: f32) -> Self {
+    fn new(sample_rate: f32, track: Arc<TrackState>) -> Self {
         Self {
+            track,
             inner: Mutex::new(ReaderState {
                 started: false,
                 sample_rate: f64::from(sample_rate),
@@ -507,7 +713,13 @@ impl AudioStreamReader for HostInputReader {
         if !state.started || state.samples.len() < FRAMES_PER_BLOCK_USIZE {
             return zeros();
         }
-        Block::for_vec(state.samples.drain(..FRAMES_PER_BLOCK_USIZE).collect())
+        let block: Vec<f32> = state.samples.drain(..FRAMES_PER_BLOCK_USIZE).collect();
+        // A stopped or disabled track carries silence (mediacapture-main).
+        let track = &self.queue.track;
+        if track.stopped.load(Ordering::Relaxed) || track.disabled.load(Ordering::Relaxed) {
+            return zeros();
+        }
+        Block::for_vec(block)
     }
 
     fn start(&self) {
@@ -588,6 +800,20 @@ impl Resampler {
         }
         self.previous = input[n - 1];
         self.position -= n as f64;
+    }
+}
+
+/// The page stopped (`stop()`) or disabled (`enabled = false`) the microphone
+/// track `id`. A stopped track no longer counts as reading the microphone, so
+/// the provider is told once no other track does. Unknown ids are ignored.
+pub(crate) fn set_track_state(id: &str, stopped: bool, enabled: bool) {
+    let Some(track) = input().streams.get(id).cloned() else {
+        return;
+    };
+    track.disabled.store(!enabled, Ordering::Relaxed);
+    let was_stopped = track.stopped.swap(stopped || track.stopped.load(Ordering::Relaxed), Ordering::Relaxed);
+    if stopped && !was_stopped {
+        notify_activity();
     }
 }
 
@@ -740,6 +966,40 @@ mod tests {
         }
         // One second in, one second out, give or take a sample.
         assert!((out.len() as i64 - 48_000).abs() <= 1, "{}", out.len());
+    }
+
+    fn tapped(blocks: &[Block]) -> Vec<Vec<f32>> {
+        let tap = Tap::default();
+        tap.lock().wanted = true;
+        for block in blocks {
+            tap.push(Chunk::new(block.clone()));
+        }
+        let mut state = tap.lock();
+        state.channels.iter_mut().map(|queue| queue.drain(..).collect()).collect()
+    }
+
+    #[test]
+    fn tap_keeps_each_channel() {
+        let mut stereo = Vec::with_capacity(2 * FRAMES_PER_BLOCK_USIZE);
+        stereo.extend(std::iter::repeat_n(0.25, FRAMES_PER_BLOCK_USIZE));
+        stereo.extend(std::iter::repeat_n(-0.5, FRAMES_PER_BLOCK_USIZE));
+        let channels = tapped(&[Block::for_vec(stereo.clone()), Block::for_vec(stereo)]);
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0], vec![0.25; 2 * FRAMES_PER_BLOCK_USIZE]);
+        assert_eq!(channels[1], vec![-0.5; 2 * FRAMES_PER_BLOCK_USIZE]);
+    }
+
+    #[test]
+    fn tap_turns_silent_blocks_into_zeros() {
+        let channels = tapped(&[Block::default()]);
+        assert_eq!(channels, vec![vec![0.; FRAMES_PER_BLOCK_USIZE]]);
+    }
+
+    #[test]
+    fn unwanted_tap_keeps_nothing() {
+        let tap = Tap::default();
+        tap.push(Chunk::new(Block::for_channels_explicit(1)));
+        assert!(tap.lock().channels.is_empty());
     }
 
     fn clock() -> Clock {

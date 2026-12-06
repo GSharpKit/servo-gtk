@@ -37,6 +37,9 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] 
 # Used to render the serde-serializable `JSValue` returned by evaluate_javascript
 # into a plain JSON string for the C callback. Pinned to whatever `servo` resolves.
 serde_json = "1.0"
+# PCM for the AudioWorklet emulation crosses to the page as base64. Already in
+# the graph (via headers and content-security-policy); same version.
+base64 = "0.22"
 # Opt-in engine diagnostics (RUST_LOG). Servo already builds env_logger -- it is
 # a direct dependency of the `servo` crate -- so naming it here adds no crate to
 # the graph and nothing to the build; it only makes the API reachable from our

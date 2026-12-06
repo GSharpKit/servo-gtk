@@ -87,6 +87,10 @@ mod permission_request;
 
 use permission_request::ServoPermissionRequest;
 
+/// AudioWorklet emulation: the bridge to the JS shim injected into pages.
+#[path = "servo-audio-worklet.rs"]
+mod audio_worklet;
+
 /// Our servo-media backend: a running Web Audio clock and a microphone the
 /// host feeds. See the module docs.
 #[path = "servo-media-backend.rs"]
@@ -608,6 +612,11 @@ pub struct ServoWebViewHandle {
     // webview in the constellation and removes its painter (WebRender and the
     // swgl context with it) while the shared instance is still alive.
     webview: WebView,
+    /// Injects the AudioWorklet shim. Per webview, not shared: it holds a
+    /// `Servo`, and a global one would keep the instance from shutting down.
+    _user_content: Rc<servo::UserContentManager>,
+    /// The library's side of the AudioWorklet emulation.
+    worklet: audio_worklet::WorkletBridge,
     servo: Servo,
     delegate: Rc<EmbedderDelegate>,
     // Kept alive for as long as the webview lives; the delegate also holds a
@@ -1157,8 +1166,11 @@ unsafe fn new_handle(
     diagnostics::trace("Servo ready, building WebView");
 
     let delegate = Rc::new(EmbedderDelegate::new(rendering_context.clone(), host_gl));
+    let user_content = Rc::new(servo::UserContentManager::new(&servo));
+    user_content.add_script(Rc::new(audio_worklet::user_script()));
     let mut builder = WebViewBuilder::new(&servo, rendering_context.clone())
-        .delegate(delegate.clone());
+        .delegate(delegate.clone())
+        .user_content_manager(user_content.clone());
     if let Some(url) = initial_url {
         builder = builder.url(url);
     }
@@ -1173,6 +1185,8 @@ unsafe fn new_handle(
     LIVE_HANDLES.with(|count| count.set(count.get() + 1));
     let handle = Box::new(ServoWebViewHandle {
         webview,
+        _user_content: user_content,
+        worklet: audio_worklet::WorkletBridge::default(),
         servo,
         delegate,
         rendering,
@@ -1759,10 +1773,16 @@ pub unsafe extern "C" fn servo_webview_key(
 /// `webview` must be a valid handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn servo_webview_spin(webview: *mut ServoWebViewHandle) {
-    if let Some(handle) = unsafe { as_handle(webview) } {
+    let handle = unsafe { as_handle(webview) };
+    if let Some(handle) = &handle {
         handle.servo.spin_event_loop();
     }
     deliver_script_results();
+    // After the results: it may evaluate script, which must not happen while
+    // Servo's event loop is running a result callback.
+    if let Some(handle) = handle {
+        handle.worklet.poll(&handle.webview);
+    }
 }
 
 /// Return the currently loaded URL as a newly-allocated UTF-8 C string, or NULL
