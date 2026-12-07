@@ -16,6 +16,9 @@
  * getUserMedia({audio: {deviceId}}). The application can set a default, or
  * restrict pages to one input (servo_gtk_set_microphone()).
  *
+ * A capture that delivers nothing is restarted (the watchdog below): a
+ * headset's profile switch sometimes leaves the new stream without data.
+ *
  * SERVO_GTK_MICROPHONE_SOURCE overrides the source as a gst-launch
  * description, e.g. "audiotestsrc is-live=true" for a test tone.
  */
@@ -35,6 +38,10 @@
 /* What is captured: mono 32-bit float, at a rate every context resamples
  * from. The engine resamples per AudioContext. */
 #define SERVO_GTK_MICROPHONE_RATE 48000
+
+/* A running capture that delivers nothing for this long has stalled; a live
+ * source delivers silence, not nothing. */
+#define SERVO_GTK_MICROPHONE_STALL_US (1500 * G_TIME_SPAN_MILLISECOND)
 
 #if G_BYTE_ORDER == G_LITTLE_ENDIAN
 #define SERVO_GTK_MICROPHONE_FORMAT "F32LE"
@@ -62,6 +69,10 @@ static gboolean          app_exclusive;
 static gchar            *page_device;      /* what pages asked for */
 static gchar            *capture_device;   /* what the pipeline captures */
 static gboolean          page_reading;
+static guint             watchdog_id;
+static gint              samples_seen;      /* atomic, bumped per sample */
+static gint              watchdog_seen;
+static gint64            watchdog_progress;
 
 static void servo_gtk_microphone_stop_capture(void);
 static void servo_gtk_microphone_start_capture(void);
@@ -279,6 +290,7 @@ servo_gtk_microphone_on_sample(GstAppSink *sink, gpointer user_data)
         return GST_FLOW_EOS;
     }
     buffer = gst_sample_get_buffer(sample);
+    g_atomic_int_inc(&samples_seen);
     if (buffer != NULL && gst_buffer_map(buffer, &map, GST_MAP_READ)) {
         servo_audio_input_push((const float *) map.data, map.size / sizeof(float), 1,
                                SERVO_GTK_MICROPHONE_RATE);
@@ -307,7 +319,24 @@ servo_gtk_microphone_on_bus_message(GstBus *bus, GstMessage *message, gpointer u
     return G_SOURCE_CONTINUE;
 }
 
-/* The source element: the override, the chosen device, or the default. */
+/* The system's default input, if the monitor knows it. */
+static ServoGtkMicrophone *
+servo_gtk_microphone_find_default(void)
+{
+    for (guint i = 0; microphones != NULL && i < microphones->len; i++) {
+        ServoGtkMicrophone *microphone = g_ptr_array_index(microphones, i);
+
+        if (microphone->is_default) {
+            return microphone;
+        }
+    }
+    return NULL;
+}
+
+/* The source element: the override, the chosen device, the default device,
+ * or whatever the platform calls its default. The default goes through its
+ * device like a chosen one, so it stalls alike (see the watchdog): the
+ * PulseAudio source autoaudiosrc may pick fills a stall with silence. */
 static GstElement *
 servo_gtk_microphone_make_source(const gchar *device_id, GError **error)
 {
@@ -317,6 +346,9 @@ servo_gtk_microphone_make_source(const gchar *device_id, GError **error)
     if (override != NULL && *override != '\0') {
         return gst_parse_bin_from_description(override, TRUE, error);
     }
+    if (microphone == NULL) {
+        microphone = servo_gtk_microphone_find_default();
+    }
     if (microphone != NULL) {
         GstElement *source = gst_device_create_element(microphone->device, NULL);
 
@@ -325,6 +357,31 @@ servo_gtk_microphone_make_source(const gchar *device_id, GError **error)
         }
     }
     return gst_element_factory_make("autoaudiosrc", NULL);
+}
+
+/* Restart a capture that delivers nothing (see the top of the file). */
+static gboolean
+servo_gtk_microphone_watchdog(gpointer user_data)
+{
+    gint   seen = g_atomic_int_get(&samples_seen);
+    gint64 now = g_get_monotonic_time();
+
+    (void) user_data;
+    if (seen != watchdog_seen) {
+        watchdog_seen = seen;
+        watchdog_progress = now;
+        return G_SOURCE_CONTINUE;
+    }
+    if (now - watchdog_progress < SERVO_GTK_MICROPHONE_STALL_US) {
+        return G_SOURCE_CONTINUE;
+    }
+    g_message("Servo: the microphone delivered nothing for %d ms; restarting it.",
+              (int) ((now - watchdog_progress) / G_TIME_SPAN_MILLISECOND));
+    /* This source ends here; starting adds a fresh one. */
+    watchdog_id = 0;
+    servo_gtk_microphone_stop_capture();
+    servo_gtk_microphone_start_capture();
+    return G_SOURCE_REMOVE;
 }
 
 static void
@@ -380,19 +437,33 @@ servo_gtk_microphone_start_capture(void)
 
     g_free(capture_device);
     capture_device = g_strdup(device_id);
-    g_debug("Servo: capturing from %s",
-            servo_gtk_microphone_find(device_id) != NULL
-                ? servo_gtk_microphone_find(device_id)->label : "the default input");
+    {
+        ServoGtkMicrophone *shown = servo_gtk_microphone_find(device_id);
+
+        if (shown == NULL) {
+            shown = servo_gtk_microphone_find_default();
+        }
+        g_debug("Servo: capturing from %s%s", shown != NULL ? shown->label : "the default input",
+                device_id == NULL && shown != NULL ? " (the default)" : "");
+    }
 
     if (gst_element_set_state(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
         g_warning("Servo: the microphone could not be started.");
         servo_gtk_microphone_stop_capture();
+        return;
     }
+    watchdog_seen = g_atomic_int_get(&samples_seen);
+    watchdog_progress = g_get_monotonic_time();
+    watchdog_id = g_timeout_add(250, servo_gtk_microphone_watchdog, NULL);
 }
 
 static void
 servo_gtk_microphone_stop_capture(void)
 {
+    if (watchdog_id != 0) {
+        g_source_remove(watchdog_id);
+        watchdog_id = 0;
+    }
     if (bus_watch_id != 0) {
         g_source_remove(bus_watch_id);
         bus_watch_id = 0;
