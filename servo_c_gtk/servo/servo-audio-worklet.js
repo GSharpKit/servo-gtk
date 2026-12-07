@@ -855,7 +855,7 @@
                 }
                 return {
                     deviceId: trackState(this).deviceId ?? 'default',
-                    groupId: '',
+                    groupId: trackState(this).groupId ?? '',
                     channelCount: 1,
                     sampleRate: 48000,
                     sampleSize: 32,
@@ -871,7 +871,7 @@
                 }
                 return {
                     deviceId: trackState(this).deviceId ?? 'default',
-                    groupId: '',
+                    groupId: trackState(this).groupId ?? '',
                     channelCount: { min: 1, max: 1 },
                     sampleRate: { min: 48000, max: 48000 },
                     sampleSize: { min: 32, max: 32 },
@@ -966,6 +966,7 @@
                             const state = trackState(track);
                             state.label = device?.label ?? 'Microphone';
                             state.deviceId = device?.deviceId ?? 'default';
+                            state.groupId = device?.groupId ?? '';
                             state.microphone = true;
                             bridge.microphones.push(new WeakRef(track));
                             if (chosen !== null) {
@@ -980,17 +981,48 @@
                 }, 'getUserMedia'),
             });
 
-            const hidden = (info) => {
-                const copy = Object.create(Object.getPrototypeOf(info));
-                for (const [name, value] of [['deviceId', ''], ['kind', info.kind], ['label', ''], ['groupId', '']]) {
-                    Object.defineProperty(copy, name, { value, enumerable: true });
+            /* The engine's MediaDeviceInfo has no group id: the library
+             * appends it to the label, after a NUL. Split it here; and blank
+             * what a page may not see yet (hidden). */
+            const blanked = new WeakSet();
+            if (typeof MediaDeviceInfo !== 'undefined') {
+                const proto = MediaDeviceInfo.prototype;
+                const native = {};
+                for (const name of ['deviceId', 'kind', 'label', 'groupId']) {
+                    native[name] = Object.getOwnPropertyDescriptor(proto, name);
                 }
-                Object.defineProperty(copy, 'toJSON', {
-                    value: mask(function toJSON() {
-                        return { deviceId: '', kind: this.kind, label: '', groupId: '' };
-                    }, 'toJSON'),
-                });
-                return copy;
+                const parts = (d) => {
+                    const raw = native.label.get.call(d);
+                    const at = raw.indexOf('\0');
+                    return at < 0 ? [raw, native.groupId.get.call(d)] : [raw.slice(0, at), raw.slice(at + 1)];
+                };
+                const members = {
+                    deviceId(d) { return blanked.has(d) ? '' : native.deviceId.get.call(d); },
+                    label(d) { return blanked.has(d) ? '' : parts(d)[0]; },
+                    groupId(d) { return blanked.has(d) ? '' : parts(d)[1]; },
+                };
+                if (Object.values(native).every((descriptor) => descriptor?.get !== undefined)) {
+                    for (const [name, read] of Object.entries(members)) {
+                        const get = function () {
+                            return read(this);
+                        };
+                        Object.defineProperty(get, 'name', { value: `get ${name}` });
+                        Object.defineProperty(proto, name, {
+                            configurable: native[name].configurable, enumerable: native[name].enumerable,
+                            get: mask(get, `get ${name}`),
+                        });
+                    }
+                    Object.defineProperty(proto, 'toJSON', {
+                        configurable: true, enumerable: true, writable: true,
+                        value: mask(function toJSON() {
+                            return { deviceId: this.deviceId, kind: this.kind, label: this.label, groupId: this.groupId };
+                        }, 'toJSON'),
+                    });
+                }
+            }
+            const hidden = (d) => {
+                blanked.add(d);
+                return d;
             };
             Object.defineProperty(MediaDevices.prototype, 'enumerateDevices', {
                 configurable: true, enumerable: true, writable: true,

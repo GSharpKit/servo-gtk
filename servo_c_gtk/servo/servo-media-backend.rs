@@ -200,10 +200,18 @@ impl AudioBackend for HostMediaBackend {
 /// One audio input -- the host's -- while a provider is registered.
 struct HostDeviceMonitor;
 
+/// Between label and group id in the labels Servo gets, see
+/// [`HostDeviceMonitor::enumerate_devices`]. Must match the page shim.
+const LABEL_GROUP_SEPARATOR: char = '\0';
+
 impl MediaDeviceMonitor for HostDeviceMonitor {
     /// The host's inputs ([`servo_audio_input_set_devices`]), the default
     /// first; one generic input if it gave none. The page shim hides labels
     /// and ids until the page may use the microphone, as browsers do.
+    ///
+    /// Servo's `MediaDeviceInfo` has no group id, so it rides in the label,
+    /// after a NUL ([`LABEL_GROUP_SEPARATOR`]); the shim's `label` and
+    /// `groupId` getters split it.
     fn enumerate_devices(&self) -> Option<Vec<MediaDeviceInfo>> {
         let input = input();
         let Some(provider) = &input.provider else {
@@ -224,7 +232,11 @@ impl MediaDeviceMonitor for HostDeviceMonitor {
                 .map(|device| MediaDeviceInfo {
                     device_id: device.id.clone(),
                     kind: MediaDeviceKind::AudioInput,
-                    label: device.label.clone(),
+                    label: if device.group_id.is_empty() {
+                        device.label.clone()
+                    } else {
+                        format!("{}{LABEL_GROUP_SEPARATOR}{}", device.label, device.group_id)
+                    },
                 })
                 .collect(),
         )
@@ -605,10 +617,13 @@ struct Provider {
 unsafe impl Send for Provider {}
 
 /// One of the host's inputs.
+#[derive(PartialEq)]
 struct HostDevice {
     id: String,
     label: String,
     is_default: bool,
+    /// Shared by the inputs of one physical device; empty for none.
+    group_id: String,
 }
 
 struct DeviceCallback {
@@ -1133,6 +1148,9 @@ pub struct ServoAudioInputDevice {
     pub label: *const c_char,
     /// The system's default input.
     pub is_default: bool,
+    /// Opaque id (UTF-8) shared by the inputs of one physical device, the
+    /// `groupId`; NULL for none.
+    pub group_id: *const c_char,
 }
 
 /// Called when pages want another input: the device id (UTF-8) the most
@@ -1142,8 +1160,8 @@ pub struct ServoAudioInputDevice {
 pub type ServoAudioInputDeviceCallback = extern "C" fn(device_id: *const c_char, user_data: *mut c_void);
 
 /// Tell pages which inputs exist (`enumerateDevices()`, `deviceId`). Replaces
-/// the previous list; pages get a `devicechange` event. With none, pages see
-/// one generic input.
+/// the previous list; pages get a `devicechange` event if it changed. With
+/// none, pages see one generic input.
 ///
 /// # Safety
 /// `devices` must point to `n` entries whose strings are NUL-terminated, or
@@ -1166,13 +1184,16 @@ pub unsafe extern "C" fn servo_audio_input_set_devices(
                     id: string(device.id).filter(|id| !id.is_empty())?,
                     label: string(device.label).unwrap_or_default(),
                     is_default: device.is_default,
+                    group_id: string(device.group_id).unwrap_or_default(),
                 })
             })
             .collect()
     };
     let mut input = input();
-    input.devices = list;
-    input.devices_version += 1;
+    if input.devices != list {
+        input.devices = list;
+        input.devices_version += 1;
+    }
 }
 
 /// Register the callback that is told which input pages want (see

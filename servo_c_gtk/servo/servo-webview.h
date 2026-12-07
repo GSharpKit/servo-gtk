@@ -382,15 +382,18 @@ void servo_audio_input_set_provider(const char                   *label,
                                     void                         *user_data);
 
 /* The host's audio inputs: what pages see in enumerateDevices() and ask for
- * with getUserMedia({audio: {deviceId}}). `id` is stable and opaque. */
+ * with getUserMedia({audio: {deviceId}}). `id` is stable and opaque;
+ * `group_id` (opaque, NULL for none) is shared by the inputs of one physical
+ * device (MediaDeviceInfo.groupId). */
 typedef struct {
     const char *id;
     const char *label;
     bool        is_default;
+    const char *group_id;
 } ServoAudioInputDevice;
 
-/* Replace the list (copied; pages get a devicechange event). With none,
- * pages see one generic input. */
+/* Replace the list (copied; pages get a devicechange event if it changed).
+ * With none, pages see one generic input. */
 void servo_audio_input_set_devices(const ServoAudioInputDevice *devices, size_t n);
 
 /* Pages want another input: the id the most recently started reading track

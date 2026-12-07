@@ -16,6 +16,12 @@
  * getUserMedia({audio: {deviceId}}). The application can set a default, or
  * restrict pages to one input (servo_gtk_set_microphone()).
  *
+ * Inputs of one physical device share a group id (MediaDeviceInfo.groupId).
+ * A Bluetooth headset that PipeWire offers through a loopback source -- the
+ * one that switches the headset to its headset profile when captured --
+ * shows only that source: the headset-profile source it then adds is the
+ * same microphone, and would only make pages see a device come and go.
+ *
  * A capture that delivers nothing is restarted (the watchdog below): a
  * headset's profile switch sometimes leaves the new stream without data.
  *
@@ -52,6 +58,7 @@
 /* One of the system's inputs. */
 typedef struct {
     gchar     *id;
+    gchar     *group_id;
     gchar     *label;
     gboolean   is_default;
     GstDevice *device;
@@ -83,6 +90,7 @@ servo_gtk_microphone_free(gpointer data)
     ServoGtkMicrophone *microphone = data;
 
     g_free(microphone->id);
+    g_free(microphone->group_id);
     g_free(microphone->label);
     gst_clear_object(&microphone->device);
     g_free(microphone);
@@ -121,6 +129,46 @@ servo_gtk_microphone_id(GstDevice *device)
     g_free(hash);
     g_free(key);
     return id;
+}
+
+/* The physical device an input belongs to (PipeWire's device object), or
+ * NULL where the platform does not say. */
+static gchar *
+servo_gtk_microphone_device_key(GstStructure *properties)
+{
+    const GValue *value = properties != NULL ? gst_structure_get_value(properties, "device.id") : NULL;
+
+    return value != NULL ? g_strdup_value_contents(value) : NULL;
+}
+
+/* An opaque group id: shared by the inputs of one device, else the input's
+ * own. Salted so it never equals a deviceId. */
+static gchar *
+servo_gtk_microphone_group_id(const gchar *device_key, const gchar *id)
+{
+    gchar *key = g_strconcat("servo-group:", device_key != NULL ? device_key : id, NULL);
+    gchar *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, key, -1);
+    gchar *group_id = g_strndup(hash, 32);
+
+    g_free(hash);
+    g_free(key);
+    return group_id;
+}
+
+/* PipeWire's loopback source for a Bluetooth headset. PipeWire's properties
+ * are strings ("true"). */
+static gboolean
+servo_gtk_microphone_is_loopback(GstStructure *properties)
+{
+    const GValue *value = properties != NULL ? gst_structure_get_value(properties, "bluez5.loopback") : NULL;
+
+    if (value == NULL) {
+        return FALSE;
+    }
+    if (G_VALUE_HOLDS_BOOLEAN(value)) {
+        return g_value_get_boolean(value);
+    }
+    return G_VALUE_HOLDS_STRING(value) && g_strcmp0(g_value_get_string(value), "true") == 0;
 }
 
 static ServoGtkMicrophone *
@@ -169,6 +217,7 @@ servo_gtk_microphone_publish(void)
             continue;
         }
         entry.id = microphone->id;
+        entry.group_id = microphone->group_id;
         entry.label = microphone->label;
         /* Exclusive: the one input is the default too. */
         entry.is_default = app_exclusive ? TRUE : microphone->is_default;
@@ -198,7 +247,8 @@ servo_gtk_microphone_follow(void)
 static void
 servo_gtk_microphone_refresh(void)
 {
-    GList *devices;
+    GList      *devices;
+    GHashTable *loopbacks;
 
     if (monitor == NULL) {
         return;
@@ -206,17 +256,44 @@ servo_gtk_microphone_refresh(void)
     g_clear_pointer(&microphones, g_ptr_array_unref);
     microphones = g_ptr_array_new_with_free_func(servo_gtk_microphone_free);
     devices = gst_device_monitor_get_devices(monitor);
+
+    /* The devices offered through a headset loopback source. */
+    loopbacks = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    for (GList *l = devices; l != NULL; l = l->next) {
+        GstStructure *properties = gst_device_get_properties(l->data);
+        gchar        *device_key = servo_gtk_microphone_device_key(properties);
+
+        if (device_key != NULL && servo_gtk_microphone_is_loopback(properties)) {
+            g_hash_table_add(loopbacks, g_steal_pointer(&device_key));
+        }
+        g_free(device_key);
+        if (properties != NULL) {
+            gst_structure_free(properties);
+        }
+    }
+
     for (GList *l = devices; l != NULL; l = l->next) {
         GstDevice          *device = l->data;
         GstStructure       *properties = gst_device_get_properties(device);
-        ServoGtkMicrophone *microphone = g_new0(ServoGtkMicrophone, 1);
+        gchar              *device_key = servo_gtk_microphone_device_key(properties);
+        ServoGtkMicrophone *microphone;
 
+        /* The headset-profile source behind a loopback: the same microphone. */
+        if (device_key != NULL && !servo_gtk_microphone_is_loopback(properties) &&
+            g_hash_table_contains(loopbacks, device_key)) {
+            g_free(device_key);
+            gst_structure_free(properties);
+            continue;
+        }
+        microphone = g_new0(ServoGtkMicrophone, 1);
         microphone->id = servo_gtk_microphone_id(device);
+        microphone->group_id = servo_gtk_microphone_group_id(device_key, microphone->id);
         microphone->label = gst_device_get_display_name(device);
         if (properties != NULL) {
             gst_structure_get_boolean(properties, "is-default", &microphone->is_default);
             gst_structure_free(properties);
         }
+        g_free(device_key);
         microphone->device = gst_object_ref(device);
         /* Two nodes of one device may hash alike; keep the first. */
         if (servo_gtk_microphone_find(microphone->id) != NULL) {
@@ -225,6 +302,7 @@ servo_gtk_microphone_refresh(void)
         }
         g_ptr_array_add(microphones, microphone);
     }
+    g_hash_table_unref(loopbacks);
     g_list_free_full(devices, gst_object_unref);
     servo_gtk_microphone_publish();
     /* An unplugged input falls back to the next choice. */
