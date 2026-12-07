@@ -1243,6 +1243,32 @@ servo_gtk_web_view_on_gl_render(GtkGLArea    *area,
                                  (guint) MAX(1, self->priv->gl_height));
 }
 
+#if !defined(G_OS_WIN32)
+static void servo_gtk_shutdown_at_exit(void);
+#endif
+static void servo_gtk_watch_application(void);
+
+/*
+ * Make servo_gtk_shutdown_at_exit() run before the GL driver's own exit
+ * handler. Mesa registers one when GL first starts -- after
+ * servo_gtk_init() registered ours -- and exit() runs them last-registered
+ * first: the driver was torn down first, and freeing a GL web view at exit
+ * then called into it and crashed. Registering again once a GL web view
+ * exists puts ours ahead; it does nothing when it runs a second time.
+ */
+static void
+servo_gtk_web_view_order_exit_before_gl(void)
+{
+#if !defined(G_OS_WIN32)
+    static gboolean registered = FALSE;
+
+    if (!registered) {
+        registered = TRUE;
+        atexit(servo_gtk_shutdown_at_exit);
+    }
+#endif
+}
+
 /*
  * GtkGLArea::resize reports the framebuffer size in device pixels, which is
  * what the blit has to fill. (Servo itself is sized from the allocation.)
@@ -1277,6 +1303,25 @@ servo_gtk_web_view_on_gl_realize(GtkWidget *area, gpointer user_data)
 }
 
 /*
+ * Free the Servo webview, and what belongs to it: while its GL context still
+ * exists (GL area unrealize), or while the application shuts down.
+ */
+static void
+servo_gtk_web_view_drop_servo(ServoGtkWebView *self)
+{
+    if (self->servo != NULL) {
+        servo_gtk_web_view_dismiss_context_menu(self);
+        servo_gtk_web_view_destroy_context_popup(self);
+        servo_gtk_web_view_cancel_file_picker(self);
+        servo_webview_free(self->servo);
+        self->servo = NULL;
+        servo_gtk_web_view_update_scroll_polling(self);
+        servo_gtk_web_view_set_loading(self, FALSE);
+        servo_gtk_web_view_set_microphone_active(self, FALSE);
+    }
+}
+
+/*
  * GtkGLArea::unrealize, which runs before the area destroys its context: the
  * GL handle's WebRender objects live in that context, so the handle has to go
  * now. Once servo_gtk_release() has been called, freeing the last handle
@@ -1289,16 +1334,7 @@ servo_gtk_web_view_on_gl_unrealize(GtkWidget *area, gpointer user_data)
 
     (void) area;
 
-    if (self->servo != NULL) {
-        servo_gtk_web_view_dismiss_context_menu(self);
-        servo_gtk_web_view_destroy_context_popup(self);
-        servo_gtk_web_view_cancel_file_picker(self);
-        servo_webview_free(self->servo);
-        self->servo = NULL;
-        servo_gtk_web_view_update_scroll_polling(self);
-        servo_gtk_web_view_set_loading(self, FALSE);
-        servo_gtk_web_view_set_microphone_active(self, FALSE);
-    }
+    servo_gtk_web_view_drop_servo(self);
 }
 
 /*
@@ -1414,6 +1450,8 @@ servo_gtk_web_view_create_idle(gpointer user_data)
     if (self->servo != NULL || !servo_gtk_web_view_engine_ready()) {
         return G_SOURCE_REMOVE;
     }
+    /* The application may not have existed at servo_gtk_init(). */
+    servo_gtk_watch_application();
 
     gtk_widget_get_allocation(GTK_WIDGET(self), &allocation);
     guint width = (guint) MAX(1, allocation.width);
@@ -1439,6 +1477,7 @@ servo_gtk_web_view_create_idle(gpointer user_data)
         if (self->servo != NULL) {
             servo_webview_set_gl_frame_ready_callback(
                 self->servo, servo_gtk_web_view_on_gl_frame_ready, self);
+            servo_gtk_web_view_order_exit_before_gl();
         } else {
             GError *error = gtk_gl_area_get_error(area);
 
@@ -2252,6 +2291,35 @@ servo_gtk_web_view_print_done(ServoGtkWebView             *self,
  */
 static GThread *servo_gtk_thread = NULL;
 
+/*
+ * servo_gtk_init() holds that servo_gtk_shutdown() released for the host:
+ * the host's own servo_gtk_release() calls for them, afterwards, are no-ops.
+ */
+static guint servo_gtk_released_for_host = 0;
+
+/*
+ * Shut Servo down for the process if the host did not: free every web view's
+ * Servo webview and release the servo_gtk_init() holds, so the last release
+ * shuts Servo down cleanly, as the host's own servo_gtk_release() would.
+ * Nothing happens on another thread than Servo's.
+ */
+static void
+servo_gtk_shutdown(void)
+{
+    if (servo_gtk_thread != g_thread_self()) {
+        return;
+    }
+
+    for (GSList *l = servo_gtk_live_views; l != NULL; l = l->next) {
+        servo_gtk_web_view_drop_servo(l->data);
+    }
+
+    while (servo_gtk_init_count > 0) {
+        servo_gtk_release();
+        servo_gtk_released_for_host++;
+    }
+}
+
 #if !defined(G_OS_WIN32)
 /*
  * atexit() handler: shut Servo down if the host did not, i.e. exits with
@@ -2262,7 +2330,9 @@ static GThread *servo_gtk_thread = NULL;
  * again once released -- would crash on every quit.
  *
  * Registered at the first servo_gtk_init(), which is after Servo's library
- * registered its static destructors, so it runs before them. Freeing the
+ * registered its static destructors, so it runs before them; and again once a
+ * GL web view exists, to run before the GL driver's exit handler too (see
+ * servo_gtk_web_view_order_exit_before_gl()). Freeing the
  * webviews and releasing the holds lets the last one shut Servo down cleanly,
  * as servo_gtk_release() would. Nothing happens when exit() is called on
  * another thread than Servo's. Not on Windows: there an atexit() handler of a
@@ -2272,24 +2342,45 @@ static GThread *servo_gtk_thread = NULL;
 static void
 servo_gtk_shutdown_at_exit(void)
 {
-    if (servo_gtk_thread != g_thread_self()) {
-        return;
-    }
-
-    for (GSList *l = servo_gtk_live_views; l != NULL; l = l->next) {
-        ServoGtkWebView *view = l->data;
-
-        if (view->servo != NULL) {
-            servo_webview_free(view->servo);
-            view->servo = NULL;
-        }
-    }
-
-    while (servo_gtk_init_count > 0) {
-        servo_gtk_release();
-    }
+    servo_gtk_shutdown();
 }
 #endif
+
+/*
+ * GApplication::shutdown of the application the web views live in: shut
+ * Servo down now, while GTK, GL, GStreamer and every thread are still there
+ * -- on every platform, Windows included, where no atexit() handler does it.
+ * Connected before the class handler runs (shutdown is RUN_CLEANUP), so
+ * before GTK tears anything down. Hosts without a GApplication, or that
+ * clean up themselves, are unaffected.
+ */
+static void
+servo_gtk_on_application_shutdown(GApplication *application, gpointer user_data)
+{
+    (void) application;
+    (void) user_data;
+    servo_gtk_shutdown();
+}
+
+/* Follow the default application, once there is one: at servo_gtk_init(),
+ * or when a web view is first created. */
+static void
+servo_gtk_watch_application(void)
+{
+    static GApplication *watched = NULL;
+    GApplication        *application;
+
+    if (watched != NULL) {
+        return;
+    }
+    application = g_application_get_default();
+    if (application == NULL) {
+        return;
+    }
+    watched = application;
+    g_object_add_weak_pointer(G_OBJECT(application), (gpointer *) &watched);
+    g_signal_connect(application, "shutdown", G_CALLBACK(servo_gtk_on_application_shutdown), NULL);
+}
 
 gboolean
 servo_gtk_init(const gchar *data_dir)
@@ -2317,6 +2408,7 @@ servo_gtk_init(const gchar *data_dir)
     }
 
     servo_gtk_init_count++;
+    servo_gtk_watch_application();
     if (servo_gtk_init_count == 1) {
         /* Pages only read it once the user allowed them to. */
         servo_gtk_microphone_start_providing();
@@ -2328,6 +2420,10 @@ servo_gtk_init(const gchar *data_dir)
 void
 servo_gtk_release(void)
 {
+    if (servo_gtk_init_count == 0 && servo_gtk_released_for_host > 0) {
+        servo_gtk_released_for_host--;
+        return;
+    }
     g_return_if_fail(servo_gtk_init_count > 0);
 
     servo_gtk_init_count--;
