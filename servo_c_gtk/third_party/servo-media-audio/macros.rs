@@ -25,7 +25,9 @@ macro_rules! make_state_change(
             self.state.set(ProcessingState::$state);
             let (tx, rx) = mpsc::channel();
             let _ = self.sender.send(AudioRenderThreadMsg::$render_msg(tx));
-            rx.recv().unwrap()
+            // LOCAL PATCH (servo-gtk): after close() the rendering thread is
+            // gone; that is a failed change, not a panic (see current_time).
+            rx.recv().unwrap_or(None)
         }
     );
 );

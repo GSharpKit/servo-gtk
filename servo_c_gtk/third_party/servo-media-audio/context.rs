@@ -129,6 +129,8 @@ pub struct AudioContext {
     /// representing the final destination for all audio.
     dest_node: NodeId,
     listener: NodeId,
+    /// The last time the rendering thread reported, see `current_time`.
+    last_time: Cell<f64>,
     #[ignore_malloc_size_of = "Fn"]
     make_decoder: Arc<dyn Fn() -> Box<dyn AudioDecoder> + Sync + Send>,
 }
@@ -192,6 +194,7 @@ impl AudioContext {
             sample_rate,
             dest_node,
             listener,
+            last_time: Cell::new(0.),
             make_decoder: Arc::new(|| B::make_decoder()),
         })
     }
@@ -208,10 +211,18 @@ impl AudioContext {
         self.listener
     }
 
+    // LOCAL PATCH (servo-gtk): a closed context's rendering thread is gone,
+    // and asking it panicked -- on the page's script thread, holding the
+    // context's lock, so every later call on the context panicked too. Pages
+    // read currentTime after close() (it stays at its last value, per the
+    // spec); answer with the last time known.
     pub fn current_time(&self) -> f64 {
         let (tx, rx) = mpsc::channel();
         let _ = self.sender.send(AudioRenderThreadMsg::GetCurrentTime(tx));
-        rx.recv().unwrap()
+        if let Ok(time) = rx.recv() {
+            self.last_time.set(time);
+        }
+        self.last_time.get()
     }
 
     pub fn create_node(&self, node_type: AudioNodeInit, ch: ChannelInfo) -> Option<NodeId> {
