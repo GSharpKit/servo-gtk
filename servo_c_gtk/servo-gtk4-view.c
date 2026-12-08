@@ -114,6 +114,8 @@ struct _ServoGtkWebViewPrivate {
      * closes its dialog early. */
     ServoFilePicker    *file_picker;
     GCancellable       *file_cancellable;
+    /* What the default permission dialog merges and remembers. */
+    ServoGtkPermissionPrompts *permission_prompts;
 };
 
 G_DEFINE_TYPE_WITH_CODE(ServoGtkWebView, servo_gtk_web_view, GTK_TYPE_WIDGET,
@@ -770,11 +772,7 @@ servo_gtk_web_view_on_permission_chosen(GObject      *source,
     int                        button;
 
     button = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, NULL);
-    if (button == 1) {
-        servo_gtk_permission_request_allow(request);
-    } else {
-        servo_gtk_permission_request_deny(request);
-    }
+    servo_gtk_permission_request_finish_prompt(request, button == 1);
     g_object_unref(request);
 }
 #endif
@@ -791,6 +789,11 @@ servo_gtk_web_view_ask_permission(ServoGtkWebView *self, ServoGtkPermissionReque
 
     if (purpose == NULL) {
         servo_gtk_permission_request_deny(request);
+        return;
+    }
+
+    /* Allowed before, or the same question is already open. */
+    if (!servo_gtk_permission_request_begin_prompt(request, self->priv->permission_prompts)) {
         return;
     }
 
@@ -814,7 +817,7 @@ servo_gtk_web_view_ask_permission(ServoGtkWebView *self, ServoGtkPermissionReque
 #else
     /* GtkAlertDialog needs GTK 4.10; without a dialog, fail closed. */
     g_warning("Servo: permission prompts need GTK 4.10 or newer; denied.");
-    servo_gtk_permission_request_deny(request);
+    servo_gtk_permission_request_finish_prompt(request, FALSE);
 #endif
 }
 
@@ -1175,6 +1178,7 @@ servo_gtk_web_view_dispose(GObject *object)
         servo_gtk_web_view_destroy_context_popover(self);
         g_clear_object(&self->priv->context_actions);
         servo_gtk_web_view_cancel_file_picker(self);
+        g_clear_pointer(&self->priv->permission_prompts, servo_gtk_permission_prompts_close);
     }
 
     /* Before the child goes: a GL handle still needs the area's context. */
@@ -2057,6 +2061,7 @@ static void
 servo_gtk_web_view_init(ServoGtkWebView *self)
 {
     self->priv = g_new0(ServoGtkWebViewPrivate, 1);
+    self->priv->permission_prompts = servo_gtk_permission_prompts_new();
 
     GtkWidget *widget = GTK_WIDGET(self);
 

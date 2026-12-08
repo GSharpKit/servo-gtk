@@ -110,6 +110,8 @@ struct _ServoGtkWebViewPrivate {
     /* The file picker Servo asked for and its dialog, until it is answered. */
     ServoFilePicker      *file_picker;
     GtkFileChooserNative *file_chooser;
+    /* What the default permission dialog merges and remembers. */
+    ServoGtkPermissionPrompts *permission_prompts;
 };
 
 /* Input the child has to select: events reach this widget by bubbling up. */
@@ -770,11 +772,7 @@ servo_gtk_web_view_on_permission_response(GtkDialog *dialog, gint response, gpoi
 {
     ServoGtkPermissionRequest *request = user_data;
 
-    if (response == GTK_RESPONSE_ACCEPT) {
-        servo_gtk_permission_request_allow(request);
-    } else {
-        servo_gtk_permission_request_deny(request);
-    }
+    servo_gtk_permission_request_finish_prompt(request, response == GTK_RESPONSE_ACCEPT);
     gtk_widget_destroy(GTK_WIDGET(dialog));
 }
 
@@ -793,6 +791,10 @@ servo_gtk_web_view_ask_permission(ServoGtkWebView *self, ServoGtkPermissionReque
 
     if (purpose == NULL) {
         servo_gtk_permission_request_deny(request);
+        return;
+    }
+    /* Allowed before, or the same question is already open. */
+    if (!servo_gtk_permission_request_begin_prompt(request, self->priv->permission_prompts)) {
         return;
     }
 
@@ -1175,6 +1177,7 @@ servo_gtk_web_view_dispose(GObject *object)
         g_clear_pointer(&self->priv->context_trigger, gdk_event_free);
         g_clear_object(&self->priv->context_actions);
         servo_gtk_web_view_cancel_file_picker(self);
+        g_clear_pointer(&self->priv->permission_prompts, servo_gtk_permission_prompts_close);
     }
 
     /* Before the child goes: a GL handle still needs the area's context. */
@@ -1999,6 +2002,7 @@ static void
 servo_gtk_web_view_init(ServoGtkWebView *self)
 {
     self->priv = g_new0(ServoGtkWebViewPrivate, 1);
+    self->priv->permission_prompts = servo_gtk_permission_prompts_new();
 
     GtkWidget *widget = GTK_WIDGET(self);
 
