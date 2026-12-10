@@ -675,6 +675,21 @@ servo_gtk_web_view_on_file_chooser_response(GtkNativeDialog *dialog,
 }
 
 /*
+ * ServoTooltipCallback: the page shows a tooltip at the pointer, or withdraws
+ * it (NULL). The view's own tooltip; the child that draws has none, so GTK
+ * finds it there.
+ */
+static void
+servo_gtk_web_view_on_tooltip(const char *text, gpointer user_data)
+{
+    ServoGtkWebView *self = SERVO_GTK_WEB_VIEW(user_data);
+
+    gtk_widget_set_tooltip_text(GTK_WIDGET(self), text);
+    /* Show (or hide) it now, not only after the pointer moves again. */
+    gtk_widget_trigger_tooltip_query(GTK_WIDGET(self));
+}
+
+/*
  * ServoFilePickerCallback: an <input type="file"> was activated. Show a
  * native file dialog; only what the user picks there reaches the page.
  */
@@ -1321,6 +1336,7 @@ servo_gtk_web_view_drop_servo(ServoGtkWebView *self)
         servo_gtk_web_view_update_scroll_polling(self);
         servo_gtk_web_view_set_loading(self, FALSE);
         servo_gtk_web_view_set_microphone_active(self, FALSE);
+        gtk_widget_set_tooltip_text(GTK_WIDGET(self), NULL);
     }
 }
 
@@ -1512,6 +1528,8 @@ servo_gtk_web_view_create_idle(gpointer user_data)
             servo_gtk_web_view_on_context_menu_hidden, self);
         servo_webview_set_file_picker_callback(
             self->servo, servo_gtk_web_view_on_file_picker, self);
+        servo_webview_set_tooltip_callback(
+            self->servo, servo_gtk_web_view_on_tooltip, self);
         servo_webview_set_permission_request_callback(
             self->servo, servo_gtk_web_view_on_permission_request, self);
         servo_webview_set_microphone_callback(

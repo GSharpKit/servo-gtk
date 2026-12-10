@@ -168,6 +168,11 @@ pub type ServoContextMenuCallback = extern "C" fn(
 /// still required and simply has no effect.
 pub type ServoContextMenuHiddenCallback = extern "C" fn(user_data: *mut c_void);
 
+/// Called when the page shows a tooltip (`text`, NUL-terminated UTF-8, valid
+/// only for the call) or withdraws it (`text` is NULL). Servo 0.9.0 sends the
+/// `alt` text of the image under the pointer.
+pub type ServoTooltipCallback = extern "C" fn(text: *const c_char, user_data: *mut c_void);
+
 /// Called when the page asks for a permission (microphone, camera,
 /// geolocation, ...). The host owns `request` and must finish it with exactly
 /// one of `servo_permission_request_allow` or `servo_permission_request_deny`,
@@ -241,6 +246,11 @@ struct PermissionRequestCallback {
     user_data: *mut c_void,
 }
 
+struct TooltipCallback {
+    func: ServoTooltipCallback,
+    user_data: *mut c_void,
+}
+
 struct FilePickerCallback {
     func: ServoFilePickerCallback,
     user_data: *mut c_void,
@@ -277,6 +287,10 @@ struct EmbedderDelegate {
     console_callback: RefCell<Option<ConsoleCallback>>,
     file_picker_callback: RefCell<Option<FilePickerCallback>>,
     permission_callback: RefCell<Option<PermissionRequestCallback>>,
+    tooltip_callback: RefCell<Option<TooltipCallback>>,
+    /// The tooltip last handed to C, so a matching `hide_embedder_control`
+    /// withdraws it.
+    tooltip_id: Cell<Option<EmbedderControlId>>,
     /// Set once the top-level browsing context exists, see
     /// [`EmbedderDelegate::load_when_ready`].
     browsing_context_ready: Cell<bool>,
@@ -312,6 +326,8 @@ impl EmbedderDelegate {
             console_callback: RefCell::new(None),
             file_picker_callback: RefCell::new(None),
             permission_callback: RefCell::new(None),
+            tooltip_callback: RefCell::new(None),
+            tooltip_id: Cell::new(None),
             browsing_context_ready: Cell::new(false),
             pending_load: RefCell::new(None),
             has_presented: Cell::new(false),
@@ -333,6 +349,22 @@ impl EmbedderDelegate {
         };
         let picker = Box::into_raw(Box::new(ServoFilePicker::new(picker)));
         func(picker, user_data);
+    }
+
+    /// Hand a tooltip's text to the host, or withdraw it with `None`.
+    fn show_tooltip(&self, text: Option<&str>) {
+        let Some((func, user_data)) = self
+            .tooltip_callback
+            .borrow()
+            .as_ref()
+            .map(|c| (c.func, c.user_data))
+        else {
+            return;
+        };
+        match text.map(|text| CString::new(text.replace('\0', " "))) {
+            Some(Ok(text)) => func(text.as_ptr(), user_data),
+            _ => func(std::ptr::null(), user_data),
+        }
     }
 
     /// A navigation started. The very first page has nothing to keep on
@@ -495,12 +527,16 @@ impl WebViewDelegate for EmbedderDelegate {
     }
 
     fn show_embedder_control(&self, _webview: WebView, control: EmbedderControl) {
-        // Only the context menu and the file picker are handled. Every other
-        // control (select popups, colour pickers, dialogs) is dropped, which
-        // answers it with Servo's default -- as before.
+        // Only the context menu, the file picker and tooltips are handled.
+        // Every other control (select popups, colour pickers, dialogs) is
+        // dropped, which answers it with Servo's default -- as before.
         let menu = match control {
             EmbedderControl::ContextMenu(menu) => menu,
             EmbedderControl::FilePicker(picker) => return self.show_file_picker(picker),
+            EmbedderControl::Tooltip(tooltip) => {
+                self.tooltip_id.set(Some(tooltip.id));
+                return self.show_tooltip(Some(&tooltip.text));
+            },
             _ => return,
         };
         let Some((show, user_data)) = self
@@ -542,6 +578,10 @@ impl WebViewDelegate for EmbedderDelegate {
     }
 
     fn hide_embedder_control(&self, _webview: WebView, control_id: EmbedderControlId) {
+        if self.tooltip_id.get() == Some(control_id) {
+            self.tooltip_id.set(None);
+            return self.show_tooltip(None);
+        }
         if self.context_menu_id.get() != Some(control_id) {
             return;
         }
@@ -1449,6 +1489,26 @@ pub unsafe extern "C" fn servo_webview_set_file_picker_callback(
     };
     *handle.delegate.file_picker_callback.borrow_mut() =
         callback.map(|func| FilePickerCallback { func, user_data });
+}
+
+/// Register the tooltip callback, invoked when the page shows a tooltip and
+/// again (with NULL text) when it withdraws it. Pass a NULL `callback` to clear
+/// it; tooltips are then not shown.
+///
+/// # Safety
+/// `webview` must be a valid handle. `user_data` is stored verbatim and handed
+/// back to the callback; its lifetime is the caller's responsibility.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_webview_set_tooltip_callback(
+    webview: *mut ServoWebViewHandle,
+    callback: Option<ServoTooltipCallback>,
+    user_data: *mut c_void,
+) {
+    let Some(handle) = (unsafe { as_handle(webview) }) else {
+        return;
+    };
+    *handle.delegate.tooltip_callback.borrow_mut() =
+        callback.map(|func| TooltipCallback { func, user_data });
 }
 
 /// Register the context-menu callbacks. `show` receives each menu the page

@@ -155,6 +155,14 @@ void servo_context_menu_select(ServoContextMenu *menu, uint32_t action) { (void)
 void servo_context_menu_dismiss(ServoContextMenu *menu) { (void) menu; }
 
 void
+servo_webview_set_tooltip_callback(ServoWebViewHandle  *webview,
+                                   ServoTooltipCallback callback,
+                                   void                *user_data)
+{
+    (void) webview; (void) callback; (void) user_data;
+}
+
+void
 servo_webview_set_file_picker_callback(ServoWebViewHandle     *webview,
                                        ServoFilePickerCallback callback,
                                        void                   *user_data)

@@ -306,6 +306,17 @@ void servo_file_picker_submit(ServoFilePicker    *picker,
 void servo_file_picker_dismiss(ServoFilePicker *picker);
 
 /*
+ * Tooltips. `text` (UTF-8, valid only for the call) is the tooltip to show at
+ * the pointer; NULL withdraws it. Servo 0.9.0 sends the `alt` text of the
+ * image under the pointer. With no callback tooltips are not shown.
+ */
+typedef void (*ServoTooltipCallback)(const char *text, void *user_data);
+
+void servo_webview_set_tooltip_callback(ServoWebViewHandle  *webview,
+                                        ServoTooltipCallback callback,
+                                        void                *user_data);
+
+/*
  * Permission prompts. A page feature that needs consent -- the microphone or
  * camera for getUserMedia(), geolocation, notifications -- asks through an
  * opaque ServoPermissionRequest. The host owns it until it calls exactly one
