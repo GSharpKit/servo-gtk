@@ -292,6 +292,9 @@ void servo_webview_set_file_picker_callback(ServoWebViewHandle     *webview,
 
 /* Whether the page allows several files (<input multiple>). */
 bool servo_file_picker_get_select_multiple(const ServoFilePicker *picker);
+/* Whether the page wants a folder (<input webkitdirectory>): submit that one
+ * folder's path, and Servo hands the page every file below it. */
+bool servo_file_picker_get_select_directory(const ServoFilePicker *picker);
 /* File extensions from the input's `accept`, without the dot ("mp3"); none
  * means any file. Valid until the picker is finished; NULL out of range. */
 size_t      servo_file_picker_get_n_filters(const ServoFilePicker *picker);

@@ -171,6 +171,7 @@ servo_webview_set_file_picker_callback(ServoWebViewHandle     *webview,
 }
 
 bool servo_file_picker_get_select_multiple(const ServoFilePicker *picker) { (void) picker; return false; }
+bool servo_file_picker_get_select_directory(const ServoFilePicker *picker) { (void) picker; return false; }
 size_t servo_file_picker_get_n_filters(const ServoFilePicker *picker) { (void) picker; return 0; }
 
 const char *servo_file_picker_get_filter(const ServoFilePicker *picker, size_t index)

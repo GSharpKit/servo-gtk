@@ -68,6 +68,19 @@ pub unsafe extern "C" fn servo_file_picker_get_select_multiple(
     unsafe { picker.as_ref() }.is_some_and(|picker| picker.picker.allow_select_multiple())
 }
 
+/// Whether the page wants a folder rather than files (`<input
+/// webkitdirectory>`). Submit the folder's path; Servo hands the page every
+/// file below it.
+///
+/// # Safety
+/// `picker` must be a live picker from the file-picker callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_file_picker_get_select_directory(
+    picker: *const ServoFilePicker,
+) -> bool {
+    unsafe { picker.as_ref() }.is_some_and(|picker| picker.picker.select_directory())
+}
+
 /// Number of file-extension filters from the input's `accept` attribute. 0
 /// means the page accepts any file.
 ///

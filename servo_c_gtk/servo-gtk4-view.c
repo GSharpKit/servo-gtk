@@ -597,6 +597,7 @@ typedef struct {
      * request; this reference cannot. */
     GCancellable    *cancellable;
     gboolean         multiple;
+    gboolean         directory;
 } ServoGtkFileDialogClosure;
 
 /* Add the local path of `file` to `paths`; non-local files are skipped. */
@@ -622,7 +623,14 @@ servo_gtk_web_view_on_files_chosen(GObject      *source,
     GPtrArray                 *paths = g_ptr_array_new_with_free_func(g_free);
     GError                    *error = NULL;
 
-    if (closure->multiple) {
+    if (closure->directory) {
+        GFile *folder = gtk_file_dialog_select_folder_finish(dialog, result, &error);
+
+        if (folder != NULL) {
+            servo_gtk_web_view_add_file_path(paths, folder);
+            g_object_unref(folder);
+        }
+    } else if (closure->multiple) {
         GListModel *files = gtk_file_dialog_open_multiple_finish(dialog, result, &error);
 
         if (files != NULL) {
@@ -693,7 +701,10 @@ servo_gtk_web_view_on_file_picker(ServoFilePicker *picker, gpointer user_data)
     GtkFileDialog             *dialog = gtk_file_dialog_new();
     ServoGtkFileDialogClosure *closure = g_new0(ServoGtkFileDialogClosure, 1);
     GtkRoot                   *root = gtk_widget_get_root(GTK_WIDGET(self));
-    gsize                      n_filters = servo_file_picker_get_n_filters(picker);
+    /* A folder is taken whole: the file filters do not apply to it. */
+    gsize                      n_filters = servo_file_picker_get_select_directory(picker)
+                                               ? 0
+                                               : servo_file_picker_get_n_filters(picker);
 
     if (n_filters > 0) {
         GListStore    *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
@@ -726,8 +737,13 @@ servo_gtk_web_view_on_file_picker(ServoFilePicker *picker, gpointer user_data)
     closure->self = g_object_ref(self);
     closure->cancellable = g_object_ref(self->priv->file_cancellable);
     closure->multiple = servo_file_picker_get_select_multiple(picker);
+    closure->directory = servo_file_picker_get_select_directory(picker);
 
-    if (closure->multiple) {
+    if (closure->directory) {
+        gtk_file_dialog_select_folder(dialog, GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : NULL,
+                                      self->priv->file_cancellable,
+                                      servo_gtk_web_view_on_files_chosen, closure);
+    } else if (closure->multiple) {
         gtk_file_dialog_open_multiple(dialog, GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : NULL,
                                       self->priv->file_cancellable,
                                       servo_gtk_web_view_on_files_chosen, closure);

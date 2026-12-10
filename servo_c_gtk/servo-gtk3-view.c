@@ -699,17 +699,20 @@ servo_gtk_web_view_on_file_picker(ServoFilePicker *picker, gpointer user_data)
     ServoGtkWebView      *self = SERVO_GTK_WEB_VIEW(user_data);
     GtkWidget            *toplevel = gtk_widget_get_toplevel(GTK_WIDGET(self));
     GtkFileChooserNative *chooser;
-    gsize                 n_filters = servo_file_picker_get_n_filters(picker);
+    gboolean              directory = servo_file_picker_get_select_directory(picker);
+    /* A folder is taken whole: the file filters do not apply to it. */
+    gsize                 n_filters = directory ? 0 : servo_file_picker_get_n_filters(picker);
 
     /* Only one dialog at a time: a new request replaces the old one. */
     servo_gtk_web_view_cancel_file_picker(self);
 
     chooser = gtk_file_chooser_native_new(
         NULL, GTK_IS_WINDOW(toplevel) ? GTK_WINDOW(toplevel) : NULL,
-        GTK_FILE_CHOOSER_ACTION_OPEN, NULL, NULL);
+        directory ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER : GTK_FILE_CHOOSER_ACTION_OPEN,
+        NULL, NULL);
     gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(chooser), TRUE);
     gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(chooser),
-                                         servo_file_picker_get_select_multiple(picker));
+                                         !directory && servo_file_picker_get_select_multiple(picker));
     gtk_file_chooser_set_local_only(GTK_FILE_CHOOSER(chooser), TRUE);
 
     if (n_filters > 0) {
