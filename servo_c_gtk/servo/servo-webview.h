@@ -80,6 +80,8 @@ void servo_webview_release_engine(void);
  * Servo uses the same directory for hsts_list.json, localstorage.json and
  * auth_cache.json -- the latter holds HTTP authentication credentials in
  * plain text, so pick a directory only the user can read.
+ * The HTTP cache is kept there as well, in http_cache.sqlite3 (at most
+ * 100 MB), written at shutdown.
  *
  * `path` is UTF-8 and is created if missing. Call before the first webview is
  * created; returns false afterwards, or if the directory cannot be created.

@@ -763,15 +763,17 @@ fn shared_servo() -> Option<Servo> {
         let mut cell = cell.borrow_mut();
         let servo = cell.get_or_insert_with(|| {
             diagnostics::trace("building the shared Servo instance");
+            let data_directory = DATA_DIRECTORY.with(|dir| dir.borrow().clone());
+            let preferences = experimental_preferences(data_directory.as_deref());
             let opts = Opts {
-                config_dir: DATA_DIRECTORY.with(|dir| dir.borrow().clone()),
+                config_dir: data_directory,
                 ..Opts::default()
             };
             // Before the build, which would otherwise install the dummy.
             media_backend::install();
             let servo = ServoBuilder::default()
                 .opts(opts)
-                .preferences(experimental_preferences())
+                .preferences(preferences)
                 .build();
             diagnostics::trace("shared Servo instance built");
             ManuallyDrop::new(servo)
@@ -798,6 +800,12 @@ fn release_shared_servo() {
     let servo = SHARED_SERVO.with(|cell| cell.borrow_mut().take());
     if let Some(servo) = servo {
         SERVO_SHUT_DOWN.store(true, Ordering::Release);
+        // The cache lives in memory and only reaches its file when asked;
+        // without a data directory there is no file and this does nothing.
+        if DATA_DIRECTORY.with(|dir| dir.borrow().is_some()) {
+            servo.network_manager().store_http_cache_to_disk();
+            diagnostics::trace("HTTP cache stored to disk");
+        }
         diagnostics::trace("last user gone, shutting the shared Servo instance down");
         drop(ManuallyDrop::into_inner(servo));
         diagnostics::trace("shared Servo instance shut down");
@@ -843,7 +851,8 @@ pub extern "C" fn servo_webview_release_engine() {
 /// This is Servo's `config_dir`, so the same directory also gets
 /// `hsts_list.json`, `auth_cache.json` -- HTTP authentication credentials, in
 /// plain text -- and `localstorage.json`. Pick a directory only the user can
-/// read.
+/// read. The HTTP cache is kept there too, in `http_cache.sqlite3` (at most
+/// 100 MB), written when Servo shuts down.
 ///
 /// Servo reads the files once, when it is built by the first
 /// `servo_webview_new*`, and writes them when it shuts down, i.e. when the
@@ -1060,13 +1069,24 @@ const EXPERIMENTAL_WEB_PLATFORM_FEATURES: &[&str] = &[
     "mathml_core_enabled",
 ];
 
+/// The HTTP disk cache inside the data directory, see
+/// [`servo_webview_set_data_directory`].
+const HTTP_CACHE_FILE: &str = "http_cache.sqlite3";
+
 /// Build the default [`Preferences`] with every experimental Web-platform
-/// feature in [`EXPERIMENTAL_WEB_PLATFORM_FEATURES`] turned on.
-fn experimental_preferences() -> Preferences {
+/// feature in [`EXPERIMENTAL_WEB_PLATFORM_FEATURES`] turned on, and the HTTP
+/// cache kept on disk in `data_directory` if there is one (Servo's default is
+/// memory only).
+fn experimental_preferences(data_directory: Option<&std::path::Path>) -> Preferences {
     let mut preferences = Preferences::default();
     for name in EXPERIMENTAL_WEB_PLATFORM_FEATURES {
         if Preferences::exists(name) {
             preferences.set_value(name, PrefValue::Bool(true));
+        }
+    }
+    if let Some(file) = data_directory.map(|dir| dir.join(HTTP_CACHE_FILE)).and_then(|file| file.to_str().map(str::to_owned)) {
+        if Preferences::exists("network_http_disk_cache") {
+            preferences.set_value("network_http_disk_cache", PrefValue::Str(file));
         }
     }
     preferences

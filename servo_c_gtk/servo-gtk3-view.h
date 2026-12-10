@@ -282,6 +282,8 @@ typedef void (*ServoGtkPrintResultCallback) (
  * `auth_cache.json` there too. The last holds HTTP authentication credentials
  * in plain text, so use a directory only the user can read, e.g. one below
  * g_get_user_data_dir().
+ * The HTTP cache is kept there as well, in `http_cache.sqlite3` (at most
+ * 100 MB), written when Servo shuts down.
  *
  * Calls are counted and each needs its own servo_gtk_release(). Only the
  * first sets the data directory; @data_dir is ignored by later ones.
