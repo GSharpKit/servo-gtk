@@ -296,6 +296,13 @@ struct TapSocket {
     id: MediaStreamId,
 }
 
+/// Holds nothing on the heap.
+impl servo_malloc_size_of::MallocSizeOf for TapSocket {
+    fn size_of(&self, _ops: &mut servo_malloc_size_of::MallocSizeOfOps) -> usize {
+        0
+    }
+}
+
 impl MediaSocket for TapSocket {
     fn as_any(&self) -> &dyn std::any::Any {
         self

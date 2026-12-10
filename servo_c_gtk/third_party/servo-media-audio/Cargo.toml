@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88.0"
 name = "servo-media-audio"
-version = "0.8.0"
+version = "0.9.0"
 authors = ["The Servo Project Developers"]
 build = false
 publish = true
@@ -45,7 +45,7 @@ version = "0.4"
 version = "0.4.32"
 
 [dependencies.malloc_size_of]
-version = "=0.8.0"
+version = "=0.9.0"
 package = "servo-malloc-size-of"
 
 [dependencies.malloc_size_of_derive]
@@ -76,19 +76,19 @@ version = "1.0.228"
 features = ["derive"]
 
 [dependencies.servo-base]
-version = "=0.8.0"
+version = "=0.9.0"
 
 [dependencies.servo-media-derive]
-version = "=0.8.0"
+version = "=0.9.0"
 
 [dependencies.servo-media-player]
-version = "=0.8.0"
+version = "=0.9.0"
 
 [dependencies.servo-media-streams]
-version = "=0.8.0"
+version = "=0.9.0"
 
 [dependencies.servo-media-traits]
-version = "=0.8.0"
+version = "=0.9.0"
 
 [dependencies.smallvec]
 version = "1.15"

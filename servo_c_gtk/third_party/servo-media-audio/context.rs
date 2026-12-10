@@ -123,14 +123,14 @@ pub struct AudioContext {
     sender: Sender<AudioRenderThreadMsg>,
     /// State of the audio context on the control thread.
     state: Cell<ProcessingState>,
+    /// The last time reported by the rendering thread, returned if that thread has gone away.
+    last_current_time: Cell<f64>,
     /// Number of samples that will be played in one second.
     sample_rate: f32,
     /// The identifier of an AudioDestinationNode with a single input
     /// representing the final destination for all audio.
     dest_node: NodeId,
     listener: NodeId,
-    /// The last time the rendering thread reported, see `current_time`.
-    last_time: Cell<f64>,
     #[ignore_malloc_size_of = "Fn"]
     make_decoder: Arc<dyn Fn() -> Box<dyn AudioDecoder> + Sync + Send>,
 }
@@ -191,10 +191,10 @@ impl AudioContext {
             backend_chan,
             sender,
             state: Cell::new(ProcessingState::Suspended),
+            last_current_time: Cell::new(0.),
             sample_rate,
             dest_node,
             listener,
-            last_time: Cell::new(0.),
             make_decoder: Arc::new(|| B::make_decoder()),
         })
     }
@@ -211,18 +211,15 @@ impl AudioContext {
         self.listener
     }
 
-    // LOCAL PATCH (servo-gtk): a closed context's rendering thread is gone,
-    // and asking it panicked -- on the page's script thread, holding the
-    // context's lock, so every later call on the context panicked too. Pages
-    // read currentTime after close() (it stays at its last value, per the
-    // spec); answer with the last time known.
     pub fn current_time(&self) -> f64 {
         let (tx, rx) = mpsc::channel();
         let _ = self.sender.send(AudioRenderThreadMsg::GetCurrentTime(tx));
-        if let Ok(time) = rx.recv() {
-            self.last_time.set(time);
+        // The rendering thread is gone if the context was closed or the thread panicked.
+        // Keep returning the last time it reported instead of panicking.
+        if let Ok(current_time) = rx.recv() {
+            self.last_current_time.set(current_time);
         }
-        self.last_time.get()
+        self.last_current_time.get()
     }
 
     pub fn create_node(&self, node_type: AudioNodeInit, ch: ChannelInfo) -> Option<NodeId> {

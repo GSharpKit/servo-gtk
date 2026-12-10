@@ -1,6 +1,6 @@
 [package]
 name = "libservoshell"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 
 [lib]
@@ -9,7 +9,7 @@ name = "libservoshell"
 path = "servo/servo-webview.rs"
 
 [dependencies]
-#servo = { version = "0.8.0", default-features = true, features = ["gstreamer", "media-gstreamer", "servo-media-gstreamer"] }
+#servo = { version = "0.9.0", default-features = true, features = ["gstreamer", "media-gstreamer", "servo-media-gstreamer"] }
 #
 # `subtlecrypto` and `brotli-compression-stream` are named explicitly because
 # 0.6.0 moved them out of `default`: in 0.5.0 `crypto.subtle` and the brotli
@@ -24,7 +24,7 @@ path = "servo/servo-webview.rs"
 # section below -- so the thread only ever existed to fail, and leaving the
 # feature off also drops the surfman device it would have opened. `webgpu` and
 # `webxr` were already off by default in 0.5.0 and stay off.
-servo = { version = "0.8.0", default-features = true, features = [
+servo = { version = "0.9.0", default-features = true, features = [
     "subtlecrypto",
     "brotli-compression-stream",
 ] }
@@ -59,14 +59,16 @@ libc = "0.2"
 # all of them in -- named only to implement the backend traits. Pinned with
 # `=` to exactly what `servo` resolves: a second copy would be a distinct type
 # and the traits would no longer line up. Bump them together with `servo`.
-servo-media = "=0.8.0"
-servo-media-audio = "=0.8.0"
-servo-media-dummy = "=0.8.0"
-servo-media-player = "=0.8.0"
-servo-media-streams = "=0.8.0"
-servo-media-traits = "=0.8.0"
-servo-media-webrtc = "=0.8.0"
-servo-base = "=0.8.0"
+servo-media = "=0.9.0"
+servo-media-audio = "=0.9.0"
+servo-media-dummy = "=0.9.0"
+servo-media-player = "=0.9.0"
+servo-media-streams = "=0.9.0"
+servo-media-traits = "=0.9.0"
+servo-media-webrtc = "=0.9.0"
+servo-base = "=0.9.0"
+# Since 0.9.0 a MediaSocket must report its heap size (about:memory).
+servo-malloc-size-of = "=0.9.0"
 #primeorder = "=0.14.0-rc.14"
 
 # ==========================================================================
