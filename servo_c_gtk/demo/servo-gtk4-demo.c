@@ -687,6 +687,9 @@ add_tab(DemoWindow *win, const gchar *uri)
 {
     GtkWidget  *page;
     GtkWidget  *url_bar;
+    GtkWidget  *back_button;
+    GtkWidget  *forward_button;
+    GtkWidget  *reload_button;
     GtkWidget  *url_entry;
     GtkWidget  *color_button;
     GtkWidget  *pdf_button;
@@ -718,13 +721,41 @@ add_tab(DemoWindow *win, const gchar *uri)
     live_web_views++;
     g_print("tab %u: created (%u web views alive)\n", tab->id, live_web_views);
 
-    /* URL bar: type an address and press Enter to navigate; a color button on
+    /* URL bar: back, forward and reload, then type an address and press
+     * Enter to navigate; a color button on
      * the same row recolors every <h1> in the page. */
     url_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_widget_set_margin_start(url_bar, 12);
     gtk_widget_set_margin_end(url_bar, 12);
     gtk_widget_set_margin_top(url_bar, 6);
     gtk_widget_set_margin_bottom(url_bar, 6);
+
+    /* Back, forward and reload, left of the address. Back and forward are
+     * only sensitive while the web view's history has somewhere to go. */
+    back_button = gtk_button_new_from_icon_name("go-previous-symbolic");
+    gtk_widget_set_tooltip_text(back_button, "Back (Alt+Left)");
+    g_object_bind_property(web_view, "can-go-back", back_button, "sensitive",
+                           G_BINDING_SYNC_CREATE);
+    g_signal_connect_object(back_button, "clicked",
+                            G_CALLBACK(servo_gtk_web_view_go_back), web_view,
+                            G_CONNECT_SWAPPED);
+    gtk_box_append(GTK_BOX(url_bar), back_button);
+
+    forward_button = gtk_button_new_from_icon_name("go-next-symbolic");
+    gtk_widget_set_tooltip_text(forward_button, "Forward (Alt+Right)");
+    g_object_bind_property(web_view, "can-go-forward", forward_button, "sensitive",
+                           G_BINDING_SYNC_CREATE);
+    g_signal_connect_object(forward_button, "clicked",
+                            G_CALLBACK(servo_gtk_web_view_go_forward), web_view,
+                            G_CONNECT_SWAPPED);
+    gtk_box_append(GTK_BOX(url_bar), forward_button);
+
+    reload_button = gtk_button_new_from_icon_name("view-refresh-symbolic");
+    gtk_widget_set_tooltip_text(reload_button, "Reload (F5)");
+    g_signal_connect_object(reload_button, "clicked",
+                            G_CALLBACK(servo_gtk_web_view_reload), web_view,
+                            G_CONNECT_SWAPPED);
+    gtk_box_append(GTK_BOX(url_bar), reload_button);
 
     url_entry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(url_entry), "Enter URL and press Enter");
@@ -866,6 +897,43 @@ on_open_in_new_tab_action(GSimpleAction *action, GVariant *parameter, gpointer u
     add_tab(user_data, g_variant_get_string(parameter, NULL));
 }
 
+/* win.go-back, win.go-forward, win.reload: act on the tab in front. */
+static void
+on_go_back_action(GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+    DemoTab *tab = current_tab(user_data);
+
+    (void) action;
+    (void) parameter;
+    if (tab != NULL) {
+        servo_gtk_web_view_go_back(tab->web_view);
+    }
+}
+
+static void
+on_go_forward_action(GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+    DemoTab *tab = current_tab(user_data);
+
+    (void) action;
+    (void) parameter;
+    if (tab != NULL) {
+        servo_gtk_web_view_go_forward(tab->web_view);
+    }
+}
+
+static void
+on_reload_action(GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+    DemoTab *tab = current_tab(user_data);
+
+    (void) action;
+    (void) parameter;
+    if (tab != NULL) {
+        servo_gtk_web_view_reload(tab->web_view);
+    }
+}
+
 static void
 on_close_tab_action(GSimpleAction *action, GVariant *parameter, gpointer user_data)
 {
@@ -892,11 +960,17 @@ activate(GtkApplication *app, gpointer user_data)
     static const GActionEntry win_actions[] = {
         { .name = "new-tab",   .activate = on_new_tab_action },
         { .name = "close-tab", .activate = on_close_tab_action },
+        { .name = "go-back",    .activate = on_go_back_action },
+        { .name = "go-forward", .activate = on_go_forward_action },
+        { .name = "reload",     .activate = on_reload_action },
         { .name = "open-in-new-tab", .activate = on_open_in_new_tab_action,
           .parameter_type = "s" },
     };
     static const gchar *const new_tab_accels[]   = { "<Control>t", NULL };
     static const gchar *const close_tab_accels[] = { "<Control>w", NULL };
+    static const gchar *const go_back_accels[]    = { "<Alt>Left", NULL };
+    static const gchar *const go_forward_accels[] = { "<Alt>Right", NULL };
+    static const gchar *const reload_accels[]     = { "F5", "<Control>r", NULL };
 
     (void) user_data;
 
@@ -912,6 +986,9 @@ activate(GtkApplication *app, gpointer user_data)
                                     G_N_ELEMENTS(win_actions), win);
     gtk_application_set_accels_for_action(app, "win.new-tab", new_tab_accels);
     gtk_application_set_accels_for_action(app, "win.close-tab", close_tab_accels);
+    gtk_application_set_accels_for_action(app, "win.go-back", go_back_accels);
+    gtk_application_set_accels_for_action(app, "win.go-forward", go_forward_accels);
+    gtk_application_set_accels_for_action(app, "win.reload", reload_accels);
 
     box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_window_set_child(GTK_WINDOW(window), box);
