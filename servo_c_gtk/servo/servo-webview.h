@@ -519,6 +519,18 @@ void servo_webview_reload(ServoWebViewHandle *webview);
 void servo_webview_go_back(ServoWebViewHandle *webview);
 void servo_webview_go_forward(ServoWebViewHandle *webview);
 
+/*
+ * Session history changed: whether servo_webview_go_back() and
+ * servo_webview_go_forward() have an entry to go to.
+ */
+typedef void (*ServoHistoryChangedCallback)(bool  can_go_back,
+                                            bool  can_go_forward,
+                                            void *user_data);
+
+void servo_webview_set_history_changed_callback(ServoWebViewHandle         *webview,
+                                                ServoHistoryChangedCallback callback,
+                                                void                       *user_data);
+
 /* Surface size in device pixels. */
 void servo_webview_resize(ServoWebViewHandle *webview,
                           uint32_t            width,

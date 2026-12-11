@@ -178,6 +178,11 @@ pub type ServoTooltipCallback = extern "C" fn(text: *const c_char, user_data: *m
 /// valid only for the call, or NULL when the page has no title.
 pub type ServoTitleChangedCallback = extern "C" fn(title: *const c_char, user_data: *mut c_void);
 
+/// Called when the session history changes: whether there is an entry to go
+/// back to and one to go forward to.
+pub type ServoHistoryChangedCallback =
+    extern "C" fn(can_go_back: bool, can_go_forward: bool, user_data: *mut c_void);
+
 /// Called when the page's favicon changes. `pixels` is `width` x `height`
 /// RGBA, 8 bits per channel, not premultiplied, rows `width * 4` bytes apart,
 /// valid only for the call. It is NULL (and the size 0) when the page has no
@@ -272,6 +277,11 @@ struct TitleCallback {
     user_data: *mut c_void,
 }
 
+struct HistoryCallback {
+    func: ServoHistoryChangedCallback,
+    user_data: *mut c_void,
+}
+
 struct FaviconCallback {
     func: ServoFaviconChangedCallback,
     user_data: *mut c_void,
@@ -316,6 +326,7 @@ struct EmbedderDelegate {
     tooltip_callback: RefCell<Option<TooltipCallback>>,
     title_callback: RefCell<Option<TitleCallback>>,
     favicon_callback: RefCell<Option<FaviconCallback>>,
+    history_callback: RefCell<Option<HistoryCallback>>,
     /// The tooltip last handed to C, so a matching `hide_embedder_control`
     /// withdraws it.
     tooltip_id: Cell<Option<EmbedderControlId>>,
@@ -357,6 +368,7 @@ impl EmbedderDelegate {
             tooltip_callback: RefCell::new(None),
             title_callback: RefCell::new(None),
             favicon_callback: RefCell::new(None),
+            history_callback: RefCell::new(None),
             tooltip_id: Cell::new(None),
             browsing_context_ready: Cell::new(false),
             pending_load: RefCell::new(None),
@@ -684,6 +696,15 @@ impl WebViewDelegate for EmbedderDelegate {
             Some(Ok(title)) => func(title.as_ptr(), user_data),
             _ => func(ptr::null(), user_data),
         }
+    }
+
+    fn notify_history_changed(&self, _webview: WebView, entries: Vec<Url>, current: usize) {
+        let Some((func, user_data)) =
+            self.history_callback.borrow().as_ref().map(|c| (c.func, c.user_data))
+        else {
+            return;
+        };
+        func(current > 0, current + 1 < entries.len(), user_data);
     }
 
     fn notify_favicon_changed(&self, webview: WebView) {
@@ -1665,6 +1686,26 @@ pub unsafe extern "C" fn servo_webview_set_favicon_changed_callback(
     };
     *handle.delegate.favicon_callback.borrow_mut() =
         callback.map(|func| FaviconCallback { func, user_data });
+}
+
+/// Register the history callback, invoked whenever the session history
+/// changes with whether going back and going forward are possible. Pass a
+/// NULL `callback` to clear it.
+///
+/// # Safety
+/// `webview` must be a valid handle. `user_data` is stored verbatim and handed
+/// back to the callback; its lifetime is the caller's responsibility.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_webview_set_history_changed_callback(
+    webview: *mut ServoWebViewHandle,
+    callback: Option<ServoHistoryChangedCallback>,
+    user_data: *mut c_void,
+) {
+    let Some(handle) = (unsafe { as_handle(webview) }) else {
+        return;
+    };
+    *handle.delegate.history_callback.borrow_mut() =
+        callback.map(|func| HistoryCallback { func, user_data });
 }
 
 /// Register the context-menu callbacks. `show` receives each menu the page

@@ -171,6 +171,14 @@ servo_webview_set_title_changed_callback(ServoWebViewHandle       *webview,
 }
 
 void
+servo_webview_set_history_changed_callback(ServoWebViewHandle         *webview,
+                                           ServoHistoryChangedCallback callback,
+                                           void                       *user_data)
+{
+    (void) webview; (void) callback; (void) user_data;
+}
+
+void
 servo_webview_set_favicon_changed_callback(ServoWebViewHandle         *webview,
                                            ServoFaviconChangedCallback callback,
                                            void                       *user_data)

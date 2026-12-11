@@ -178,6 +178,48 @@ void servo_gtk_web_view_load_uri(ServoGtkWebView *self, const gchar *uri);
 const gchar *servo_gtk_web_view_get_uri(ServoGtkWebView *self);
 
 /**
+ * servo_gtk_web_view_go_back:
+ * @self: a #ServoGtkWebView
+ *
+ * Goes one page back in session history, if there is one, see
+ * #ServoGtkWebView:can-go-back.
+ */
+void servo_gtk_web_view_go_back(ServoGtkWebView *self);
+
+/**
+ * servo_gtk_web_view_go_forward:
+ * @self: a #ServoGtkWebView
+ *
+ * Goes one page forward in session history, if there is one, see
+ * #ServoGtkWebView:can-go-forward.
+ */
+void servo_gtk_web_view_go_forward(ServoGtkWebView *self);
+
+/**
+ * servo_gtk_web_view_reload:
+ * @self: a #ServoGtkWebView
+ *
+ * Reloads the current page.
+ */
+void servo_gtk_web_view_reload(ServoGtkWebView *self);
+
+/**
+ * servo_gtk_web_view_can_go_back:
+ * @self: a #ServoGtkWebView
+ *
+ * Returns: whether there is a page to go back to
+ */
+gboolean servo_gtk_web_view_can_go_back(ServoGtkWebView *self);
+
+/**
+ * servo_gtk_web_view_can_go_forward:
+ * @self: a #ServoGtkWebView
+ *
+ * Returns: whether there is a page to go forward to
+ */
+gboolean servo_gtk_web_view_can_go_forward(ServoGtkWebView *self);
+
+/**
  * servo_gtk_web_view_get_title:
  * @self: a #ServoGtkWebView
  *

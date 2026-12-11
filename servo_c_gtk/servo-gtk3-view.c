@@ -41,6 +41,8 @@ enum {
     PROP_MICROPHONE_ACTIVE,
     PROP_TITLE,
     PROP_FAVICON,
+    PROP_CAN_GO_BACK,
+    PROP_CAN_GO_FORWARD,
     N_PROPERTIES,
     /* GtkScrollable, overridden rather than installed, so these deliberately
      * sit past N_PROPERTIES and have no entry in `properties`. */
@@ -116,6 +118,9 @@ struct _ServoGtkWebViewPrivate {
     ServoGtkPermissionPrompts *permission_prompts;
     /* The page's title and favicon, NULL when it has none. */
     gchar              *title;
+    /* Whether session history has an entry before and after this one. */
+    gboolean            can_go_back;
+    gboolean            can_go_forward;
     GdkPixbuf          *favicon;
 };
 
@@ -347,6 +352,29 @@ servo_gtk_web_view_set_favicon(ServoGtkWebView *self, GdkPixbuf *favicon)
     g_clear_object(&self->priv->favicon);
     self->priv->favicon = favicon;
     g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_FAVICON]);
+}
+
+/* Update "can-go-back" and "can-go-forward", notifying only on a change. */
+static void
+servo_gtk_web_view_set_history(ServoGtkWebView *self, gboolean back, gboolean forward)
+{
+    g_object_freeze_notify(G_OBJECT(self));
+    if (self->priv->can_go_back != back) {
+        self->priv->can_go_back = back;
+        g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_CAN_GO_BACK]);
+    }
+    if (self->priv->can_go_forward != forward) {
+        self->priv->can_go_forward = forward;
+        g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_CAN_GO_FORWARD]);
+    }
+    g_object_thaw_notify(G_OBJECT(self));
+}
+
+/* ServoHistoryChangedCallback, from servo_webview_spin() on the main thread. */
+static void
+servo_gtk_web_view_on_history_changed(bool can_go_back, bool can_go_forward, gpointer user_data)
+{
+    servo_gtk_web_view_set_history(SERVO_GTK_WEB_VIEW(user_data), can_go_back, can_go_forward);
 }
 
 /* ServoTitleChangedCallback, from servo_webview_spin() on the main thread. */
@@ -1212,6 +1240,12 @@ servo_gtk_web_view_get_property(GObject    *object,
     case PROP_HSCROLL_POLICY:
         g_value_set_enum(value, self->priv->hscroll_policy);
         break;
+    case PROP_CAN_GO_BACK:
+        g_value_set_boolean(value, self->priv->can_go_back);
+        break;
+    case PROP_CAN_GO_FORWARD:
+        g_value_set_boolean(value, self->priv->can_go_forward);
+        break;
 
     case PROP_VSCROLL_POLICY:
         g_value_set_enum(value, self->priv->vscroll_policy);
@@ -1411,6 +1445,7 @@ servo_gtk_web_view_drop_servo(ServoGtkWebView *self)
         servo_gtk_web_view_set_microphone_active(self, FALSE);
         servo_gtk_web_view_set_title(self, NULL);
         servo_gtk_web_view_set_favicon(self, NULL);
+        servo_gtk_web_view_set_history(self, FALSE, FALSE);
         gtk_widget_set_tooltip_text(GTK_WIDGET(self), NULL);
     }
 }
@@ -1609,6 +1644,8 @@ servo_gtk_web_view_create_idle(gpointer user_data)
             self->servo, servo_gtk_web_view_on_title_changed, self);
         servo_webview_set_favicon_changed_callback(
             self->servo, servo_gtk_web_view_on_favicon_changed, self);
+        servo_webview_set_history_changed_callback(
+            self->servo, servo_gtk_web_view_on_history_changed, self);
         servo_webview_set_permission_request_callback(
             self->servo, servo_gtk_web_view_on_permission_request, self);
         servo_webview_set_microphone_callback(
@@ -1960,6 +1997,36 @@ servo_gtk_web_view_class_init(ServoGtkWebViewClass *klass)
             G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS
         );
 
+    /**
+     * ServoGtkWebView:can-go-back:
+     *
+     * Whether session history has an entry to go back to, see
+     * servo_gtk_web_view_go_back().
+     */
+    properties[PROP_CAN_GO_BACK] =
+        g_param_spec_boolean(
+            "can-go-back",
+            "Can go back",
+            "Whether there is a page to go back to",
+            FALSE,
+            G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS
+        );
+
+    /**
+     * ServoGtkWebView:can-go-forward:
+     *
+     * Whether session history has an entry to go forward to, see
+     * servo_gtk_web_view_go_forward().
+     */
+    properties[PROP_CAN_GO_FORWARD] =
+        g_param_spec_boolean(
+            "can-go-forward",
+            "Can go forward",
+            "Whether there is a page to go forward to",
+            FALSE,
+            G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS
+        );
+
     g_object_class_install_properties(object_class, N_PROPERTIES, properties);
 
     /* GtkScrollable: implementing it is what lets the widget simply be dropped
@@ -2211,6 +2278,52 @@ servo_gtk_web_view_get_favicon(ServoGtkWebView *self)
     g_return_val_if_fail(SERVO_GTK_IS_WEB_VIEW(self), NULL);
 
     return self->priv->favicon;
+}
+
+gboolean
+servo_gtk_web_view_can_go_back(ServoGtkWebView *self)
+{
+    g_return_val_if_fail(SERVO_GTK_IS_WEB_VIEW(self), FALSE);
+
+    return self->priv->can_go_back;
+}
+
+gboolean
+servo_gtk_web_view_can_go_forward(ServoGtkWebView *self)
+{
+    g_return_val_if_fail(SERVO_GTK_IS_WEB_VIEW(self), FALSE);
+
+    return self->priv->can_go_forward;
+}
+
+void
+servo_gtk_web_view_go_back(ServoGtkWebView *self)
+{
+    g_return_if_fail(SERVO_GTK_IS_WEB_VIEW(self));
+
+    if (self->servo != NULL) {
+        servo_webview_go_back(self->servo);
+    }
+}
+
+void
+servo_gtk_web_view_go_forward(ServoGtkWebView *self)
+{
+    g_return_if_fail(SERVO_GTK_IS_WEB_VIEW(self));
+
+    if (self->servo != NULL) {
+        servo_webview_go_forward(self->servo);
+    }
+}
+
+void
+servo_gtk_web_view_reload(ServoGtkWebView *self)
+{
+    g_return_if_fail(SERVO_GTK_IS_WEB_VIEW(self));
+
+    if (self->servo != NULL) {
+        servo_webview_reload(self->servo);
+    }
 }
 
 const gchar *
