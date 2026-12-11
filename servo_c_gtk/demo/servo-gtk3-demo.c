@@ -1052,6 +1052,49 @@ demo_data_dir(void)
     return dir;
 }
 
+/*
+ * --allow-microphone=SITE / --deny-microphone=SITE: answer the microphone
+ * question for SITE (e.g. https://example.com) without the dialog, through
+ * servo_gtk_permission_set_policy(); "*" means every site. Each may be given
+ * more than once.
+ */
+static gboolean
+demo_set_microphone_policies(GVariantDict *options, const gchar *name,
+                             ServoGtkPermissionPolicy policy)
+{
+    g_autofree const gchar **sites = NULL;
+    gboolean                 ok = TRUE;
+
+    if (!g_variant_dict_lookup(options, name, "^a&s", &sites)) {
+        return TRUE;
+    }
+    for (const gchar **site = sites; *site != NULL; site++) {
+        const gchar *uri = g_strcmp0(*site, "*") == 0 ? NULL : *site;
+
+        if (!servo_gtk_permission_set_policy(SERVO_GTK_PERMISSION_MICROPHONE, uri, policy)) {
+            g_printerr("--%s: \"%s\" is not a site, e.g. https://example.com\n", name, *site);
+            ok = FALSE;
+        }
+    }
+    return ok;
+}
+
+/* GApplication::handle-local-options: apply the microphone policies. */
+static gint
+on_handle_local_options(GApplication *app, GVariantDict *options, gpointer user_data)
+{
+    (void) app;
+    (void) user_data;
+
+    if (!demo_set_microphone_policies(options, "allow-microphone",
+                                      SERVO_GTK_PERMISSION_POLICY_ALLOW) ||
+        !demo_set_microphone_policies(options, "deny-microphone",
+                                      SERVO_GTK_PERMISSION_POLICY_DENY)) {
+        return 1;
+    }
+    return -1; /* go on */
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1078,6 +1121,18 @@ main(int argc, char **argv)
         G_APPLICATION_DEFAULT_FLAGS
     );
 
+    {
+        static const GOptionEntry entries[] = {
+            { "allow-microphone", 0, 0, G_OPTION_ARG_STRING_ARRAY, NULL,
+              "Let SITE use the microphone without asking (\"*\": every site)", "SITE" },
+            { "deny-microphone", 0, 0, G_OPTION_ARG_STRING_ARRAY, NULL,
+              "Refuse SITE the microphone without asking (\"*\": every site)", "SITE" },
+            { NULL }
+        };
+
+        g_application_add_main_option_entries(G_APPLICATION(app), entries);
+    }
+    g_signal_connect(app, "handle-local-options", G_CALLBACK(on_handle_local_options), NULL);
     g_signal_connect(app, "activate", G_CALLBACK(activate), NULL);
 
     status = g_application_run(G_APPLICATION(app), argc, argv);
