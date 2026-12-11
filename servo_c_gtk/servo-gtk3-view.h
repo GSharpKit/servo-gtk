@@ -170,6 +170,26 @@ void servo_gtk_web_view_load_uri(ServoGtkWebView *self, const gchar *uri);
 const gchar *servo_gtk_web_view_get_uri(ServoGtkWebView *self);
 
 /**
+ * servo_gtk_web_view_get_title:
+ * @self: a #ServoGtkWebView
+ *
+ * Gets the title of the loaded page, see #ServoGtkWebView:title.
+ *
+ * Returns: (nullable): the page title, or %NULL when it has none
+ */
+const gchar *servo_gtk_web_view_get_title(ServoGtkWebView *self);
+
+/**
+ * servo_gtk_web_view_get_favicon:
+ * @self: a #ServoGtkWebView
+ *
+ * Gets the favicon of the loaded page, see #ServoGtkWebView:favicon.
+ *
+ * Returns: (nullable) (transfer none): the favicon, or %NULL when it has none
+ */
+GdkPixbuf *servo_gtk_web_view_get_favicon(ServoGtkWebView *self);
+
+/**
  * servo_gtk_web_view_get_microphone_active:
  * @self: a #ServoGtkWebView
  *

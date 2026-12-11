@@ -179,7 +179,7 @@ impl Document {
             self.set_favicon(embedder_image);
         };
 
-        match image {
+        match image.clone() {
             Image::Raster(raster_image) => send_rasterized_favicon_to_embedder(&raster_image),
             Image::Vector(vector_image) => {
                 // This size is completely arbitrary.
@@ -191,8 +191,10 @@ impl Document {
                         send_rasterized_favicon_to_embedder(&raster_image);
                     },
                     RasterizationResult::PendingRasterization => {
-                        // The rasterization callback will end up calling "process_favicon_image" again,
-                        // but this time with a raster image.
+                        // LOCAL PATCH (servo_c_gtk): upstream says the rasterization callback
+                        // calls "process_favicon_image" again, but nothing did: keep the
+                        // image so Document::favicon_rasterization_complete can.
+                        self.set_pending_favicon_rasterization(image, is_fallback);
                         image_cache.add_rasterization_complete_listener(
                             window.pipeline_id(),
                             vector_image.id,

@@ -745,6 +745,12 @@ pub(crate) struct Document {
     favicon: RefCell<Option<Image>>,
     /// Whether an explicit `<link rel="icon">` was ever found in this [`Document`].
     ever_had_favicon_link: Cell<bool>,
+    /// LOCAL PATCH (servo_c_gtk): a vector favicon waiting to be rasterized,
+    /// and whether it is the fallback. Upstream drops it, see
+    /// `favicon_rasterization_complete`.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Only an id and metadata"]
+    pending_favicon_rasterization: RefCell<Option<(net_traits::image_cache::Image, bool)>>,
 
     /// All websockets created that are associated with this document.
     websockets: DOMTracker<WebSocket>,
@@ -4519,6 +4525,7 @@ impl Document {
             creation_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
             favicon: RefCell::new(None),
             ever_had_favicon_link: Cell::new(false),
+            pending_favicon_rasterization: RefCell::new(None),
             websockets: DOMTracker::new(),
             active_media_elements: Default::default(),
             details_name_groups: Default::default(),
@@ -5661,6 +5668,40 @@ impl Document {
     pub(crate) fn set_favicon(&self, favicon: Image) {
         *self.favicon.borrow_mut() = Some(favicon);
         self.notify_embedder_favicon();
+    }
+
+    /// LOCAL PATCH (servo_c_gtk): remember a vector favicon that the image
+    /// cache is still rasterizing.
+    pub(crate) fn set_pending_favicon_rasterization(
+        &self,
+        image: net_traits::image_cache::Image,
+        is_fallback: bool,
+    ) {
+        *self.pending_favicon_rasterization.borrow_mut() = Some((image, is_fallback));
+    }
+
+    /// LOCAL PATCH (servo_c_gtk): the image cache finished rasterizing
+    /// `image_id`. If that is the pending favicon, process it again: this time
+    /// the raster is available. Upstream expects this to happen by itself, but
+    /// the completion only dirties layout nodes, so SVG favicons never showed.
+    pub(crate) fn favicon_rasterization_complete(
+        &self,
+        image_id: net_traits::image_cache::PendingImageId,
+    ) {
+        let pending = {
+            let mut pending = self.pending_favicon_rasterization.borrow_mut();
+            match &*pending {
+                Some((net_traits::image_cache::Image::Vector(vector), _))
+                    if vector.id == image_id =>
+                {
+                    pending.take()
+                },
+                _ => None,
+            }
+        };
+        if let Some((image, is_fallback)) = pending {
+            self.process_favicon_image(image, is_fallback);
+        }
     }
 
     pub(crate) fn favicon(&self) -> Option<Image> {

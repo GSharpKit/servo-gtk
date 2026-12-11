@@ -174,6 +174,21 @@ pub type ServoContextMenuHiddenCallback = extern "C" fn(user_data: *mut c_void);
 /// image's `alt` text.
 pub type ServoTooltipCallback = extern "C" fn(text: *const c_char, user_data: *mut c_void);
 
+/// Called when the page's title changes. `title` is NUL-terminated UTF-8,
+/// valid only for the call, or NULL when the page has no title.
+pub type ServoTitleChangedCallback = extern "C" fn(title: *const c_char, user_data: *mut c_void);
+
+/// Called when the page's favicon changes. `pixels` is `width` x `height`
+/// RGBA, 8 bits per channel, not premultiplied, rows `width * 4` bytes apart,
+/// valid only for the call. It is NULL (and the size 0) when the page has no
+/// favicon, e.g. while a new page loads.
+pub type ServoFaviconChangedCallback = extern "C" fn(
+    pixels: *const u8,
+    width: u32,
+    height: u32,
+    user_data: *mut c_void,
+);
+
 /// Called when the page asks for a permission (microphone, camera,
 /// geolocation, ...). The host owns `request` and must finish it with exactly
 /// one of `servo_permission_request_allow` or `servo_permission_request_deny`,
@@ -252,6 +267,16 @@ struct TooltipCallback {
     user_data: *mut c_void,
 }
 
+struct TitleCallback {
+    func: ServoTitleChangedCallback,
+    user_data: *mut c_void,
+}
+
+struct FaviconCallback {
+    func: ServoFaviconChangedCallback,
+    user_data: *mut c_void,
+}
+
 struct FilePickerCallback {
     func: ServoFilePickerCallback,
     user_data: *mut c_void,
@@ -289,6 +314,8 @@ struct EmbedderDelegate {
     file_picker_callback: RefCell<Option<FilePickerCallback>>,
     permission_callback: RefCell<Option<PermissionRequestCallback>>,
     tooltip_callback: RefCell<Option<TooltipCallback>>,
+    title_callback: RefCell<Option<TitleCallback>>,
+    favicon_callback: RefCell<Option<FaviconCallback>>,
     /// The tooltip last handed to C, so a matching `hide_embedder_control`
     /// withdraws it.
     tooltip_id: Cell<Option<EmbedderControlId>>,
@@ -328,6 +355,8 @@ impl EmbedderDelegate {
             file_picker_callback: RefCell::new(None),
             permission_callback: RefCell::new(None),
             tooltip_callback: RefCell::new(None),
+            title_callback: RefCell::new(None),
+            favicon_callback: RefCell::new(None),
             tooltip_id: Cell::new(None),
             browsing_context_ready: Cell::new(false),
             pending_load: RefCell::new(None),
@@ -644,6 +673,74 @@ impl WebViewDelegate for EmbedderDelegate {
             (cb.0)(url.as_ptr(), cb.1);
         }
     }
+
+    fn notify_page_title_changed(&self, _webview: WebView, title: Option<String>) {
+        let Some((func, user_data)) =
+            self.title_callback.borrow().as_ref().map(|c| (c.func, c.user_data))
+        else {
+            return;
+        };
+        match title.map(|title| CString::new(title.replace('\0', " "))) {
+            Some(Ok(title)) => func(title.as_ptr(), user_data),
+            _ => func(ptr::null(), user_data),
+        }
+    }
+
+    fn notify_favicon_changed(&self, webview: WebView) {
+        let Some((func, user_data)) =
+            self.favicon_callback.borrow().as_ref().map(|c| (c.func, c.user_data))
+        else {
+            return;
+        };
+        // Converted before the call: the callback may re-enter the webview.
+        let favicon = webview.favicon().and_then(|image| straight_rgba(&image));
+        match favicon {
+            Some((pixels, width, height)) => func(pixels.as_ptr(), width, height, user_data),
+            None => func(ptr::null(), 0, 0, user_data),
+        }
+    }
+}
+
+/// A favicon as straight (not premultiplied) RGBA8, with its width and
+/// height. Servo decodes images to premultiplied pixels; hosts such as
+/// GdkPixbuf want them straight. `None` if the data does not fit the size.
+fn straight_rgba(image: &servo::Image) -> Option<(Vec<u8>, u32, u32)> {
+    use servo::PixelFormat;
+
+    let (width, height) = (image.width, image.height);
+    let count = (width as usize).checked_mul(height as usize)?;
+    let data = image.data();
+    let channels = match image.format {
+        PixelFormat::K8 => 1,
+        PixelFormat::KA8 => 2,
+        PixelFormat::RGB8 => 3,
+        PixelFormat::RGBA8 | PixelFormat::BGRA8 => 4,
+    };
+    if count == 0 || data.len() < count.checked_mul(channels)? {
+        return None;
+    }
+    let unpremultiply = |c: u8, a: u8| match a {
+        0 => 0,
+        255 => c,
+        a => ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8,
+    };
+    let mut out = Vec::with_capacity(count * 4);
+    for px in data.chunks_exact(channels).take(count) {
+        let [r, g, b, a] = match image.format {
+            PixelFormat::K8 => [px[0], px[0], px[0], 255],
+            PixelFormat::KA8 => [px[0], px[0], px[0], px[1]],
+            PixelFormat::RGB8 => [px[0], px[1], px[2], 255],
+            PixelFormat::RGBA8 => [px[0], px[1], px[2], px[3]],
+            PixelFormat::BGRA8 => [px[2], px[1], px[0], px[3]],
+        };
+        out.extend_from_slice(&[
+            unpremultiply(r, a),
+            unpremultiply(g, a),
+            unpremultiply(b, a),
+            a,
+        ]);
+    }
+    Some((out, width, height))
 }
 
 /// Opaque handle handed to C. Owns one webview, its delegate and its rendering
@@ -1530,6 +1627,44 @@ pub unsafe extern "C" fn servo_webview_set_tooltip_callback(
     };
     *handle.delegate.tooltip_callback.borrow_mut() =
         callback.map(|func| TooltipCallback { func, user_data });
+}
+
+/// Register the title callback, invoked whenever the page's title changes
+/// (NULL when it has none). Pass a NULL `callback` to clear it.
+///
+/// # Safety
+/// `webview` must be a valid handle. `user_data` is stored verbatim and handed
+/// back to the callback; its lifetime is the caller's responsibility.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_webview_set_title_changed_callback(
+    webview: *mut ServoWebViewHandle,
+    callback: Option<ServoTitleChangedCallback>,
+    user_data: *mut c_void,
+) {
+    let Some(handle) = (unsafe { as_handle(webview) }) else {
+        return;
+    };
+    *handle.delegate.title_callback.borrow_mut() =
+        callback.map(|func| TitleCallback { func, user_data });
+}
+
+/// Register the favicon callback, invoked whenever the page's favicon changes
+/// (with NULL pixels when it has none). Pass a NULL `callback` to clear it.
+///
+/// # Safety
+/// `webview` must be a valid handle. `user_data` is stored verbatim and handed
+/// back to the callback; its lifetime is the caller's responsibility.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn servo_webview_set_favicon_changed_callback(
+    webview: *mut ServoWebViewHandle,
+    callback: Option<ServoFaviconChangedCallback>,
+    user_data: *mut c_void,
+) {
+    let Some(handle) = (unsafe { as_handle(webview) }) else {
+        return;
+    };
+    *handle.delegate.favicon_callback.borrow_mut() =
+        callback.map(|func| FaviconCallback { func, user_data });
 }
 
 /// Register the context-menu callbacks. `show` receives each menu the page

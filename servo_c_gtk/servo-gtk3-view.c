@@ -39,6 +39,8 @@ enum {
     PROP_URI,
     PROP_IS_LOADING,
     PROP_MICROPHONE_ACTIVE,
+    PROP_TITLE,
+    PROP_FAVICON,
     N_PROPERTIES,
     /* GtkScrollable, overridden rather than installed, so these deliberately
      * sit past N_PROPERTIES and have no entry in `properties`. */
@@ -112,6 +114,9 @@ struct _ServoGtkWebViewPrivate {
     GtkFileChooserNative *file_chooser;
     /* What the default permission dialog merges and remembers. */
     ServoGtkPermissionPrompts *permission_prompts;
+    /* The page's title and favicon, NULL when it has none. */
+    gchar              *title;
+    GdkPixbuf          *favicon;
 };
 
 /* Input the child has to select: events reach this widget by bubbling up. */
@@ -316,6 +321,61 @@ servo_gtk_web_view_set_microphone_active(ServoGtkWebView *self, gboolean active)
 
     self->priv->microphone_active = active;
     g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_MICROPHONE_ACTIVE]);
+}
+
+/* Update "title", notifying only on an actual change. */
+static void
+servo_gtk_web_view_set_title(ServoGtkWebView *self, const gchar *title)
+{
+    if (g_strcmp0(self->priv->title, title) == 0) {
+        return;
+    }
+
+    g_free(self->priv->title);
+    self->priv->title = g_strdup(title);
+    g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_TITLE]);
+}
+
+/* Update "favicon" (taking `favicon`), notifying unless both are NULL. */
+static void
+servo_gtk_web_view_set_favicon(ServoGtkWebView *self, GdkPixbuf *favicon)
+{
+    if (self->priv->favicon == NULL && favicon == NULL) {
+        return;
+    }
+
+    g_clear_object(&self->priv->favicon);
+    self->priv->favicon = favicon;
+    g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_FAVICON]);
+}
+
+/* ServoTitleChangedCallback, from servo_webview_spin() on the main thread. */
+static void
+servo_gtk_web_view_on_title_changed(const char *title, gpointer user_data)
+{
+    servo_gtk_web_view_set_title(SERVO_GTK_WEB_VIEW(user_data), title);
+}
+
+/*
+ * ServoFaviconChangedCallback: straight RGBA, copied because it is only valid
+ * for the call. NULL pixels mean the page has no favicon (yet).
+ */
+static void
+servo_gtk_web_view_on_favicon_changed(const uint8_t *pixels,
+                                      uint32_t       width,
+                                      uint32_t       height,
+                                      gpointer       user_data)
+{
+    GdkPixbuf *favicon = NULL;
+
+    if (pixels != NULL && width > 0 && height > 0 && width <= G_MAXINT / 4 && height <= G_MAXINT) {
+        GBytes *bytes = g_bytes_new(pixels, (gsize) width * height * 4);
+
+        favicon = gdk_pixbuf_new_from_bytes(bytes, GDK_COLORSPACE_RGB, TRUE, 8,
+                                            (int) width, (int) height, (int) width * 4);
+        g_bytes_unref(bytes);
+    }
+    servo_gtk_web_view_set_favicon(SERVO_GTK_WEB_VIEW(user_data), favicon);
 }
 
 /* ServoMicrophoneCallback, from servo_webview_spin() on the main thread. */
@@ -1134,6 +1194,12 @@ servo_gtk_web_view_get_property(GObject    *object,
     case PROP_MICROPHONE_ACTIVE:
         g_value_set_boolean(value, self->priv->microphone_active);
         break;
+    case PROP_TITLE:
+        g_value_set_string(value, self->priv->title);
+        break;
+    case PROP_FAVICON:
+        g_value_set_object(value, self->priv->favicon);
+        break;
 
     case PROP_HADJUSTMENT:
         g_value_set_object(value, self->priv->hadjustment);
@@ -1196,6 +1262,7 @@ servo_gtk_web_view_dispose(GObject *object)
         g_clear_object(&self->priv->context_actions);
         servo_gtk_web_view_cancel_file_picker(self);
         g_clear_pointer(&self->priv->permission_prompts, servo_gtk_permission_prompts_close);
+        g_clear_object(&self->priv->favicon);
     }
 
     /* Before the child goes: a GL handle still needs the area's context. */
@@ -1214,6 +1281,9 @@ servo_gtk_web_view_finalize(GObject *object)
 
     servo_gtk_live_views = g_slist_remove(servo_gtk_live_views, self);
     g_clear_pointer(&self->uri, g_free);
+    if (self->priv != NULL) {
+        g_clear_pointer(&self->priv->title, g_free);
+    }
     g_clear_pointer(&self->priv, g_free);
 
     G_OBJECT_CLASS(servo_gtk_web_view_parent_class)->finalize(object);
@@ -1339,6 +1409,8 @@ servo_gtk_web_view_drop_servo(ServoGtkWebView *self)
         servo_gtk_web_view_update_scroll_polling(self);
         servo_gtk_web_view_set_loading(self, FALSE);
         servo_gtk_web_view_set_microphone_active(self, FALSE);
+        servo_gtk_web_view_set_title(self, NULL);
+        servo_gtk_web_view_set_favicon(self, NULL);
         gtk_widget_set_tooltip_text(GTK_WIDGET(self), NULL);
     }
 }
@@ -1533,6 +1605,10 @@ servo_gtk_web_view_create_idle(gpointer user_data)
             self->servo, servo_gtk_web_view_on_file_picker, self);
         servo_webview_set_tooltip_callback(
             self->servo, servo_gtk_web_view_on_tooltip, self);
+        servo_webview_set_title_changed_callback(
+            self->servo, servo_gtk_web_view_on_title_changed, self);
+        servo_webview_set_favicon_changed_callback(
+            self->servo, servo_gtk_web_view_on_favicon_changed, self);
         servo_webview_set_permission_request_callback(
             self->servo, servo_gtk_web_view_on_permission_request, self);
         servo_webview_set_microphone_callback(
@@ -1855,6 +1931,35 @@ servo_gtk_web_view_class_init(ServoGtkWebViewClass *klass)
             G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS
         );
 
+    /**
+     * ServoGtkWebView:title:
+     *
+     * The title of the loaded page, or %NULL when it has none.
+     */
+    properties[PROP_TITLE] =
+        g_param_spec_string(
+            "title",
+            "Title",
+            "The title of the loaded page",
+            NULL,
+            G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS
+        );
+
+    /**
+     * ServoGtkWebView:favicon:
+     *
+     * The favicon of the loaded page, or %NULL when it has none. It is
+     * cleared when a new page starts loading.
+     */
+    properties[PROP_FAVICON] =
+        g_param_spec_object(
+            "favicon",
+            "Favicon",
+            "The favicon of the loaded page",
+            GDK_TYPE_PIXBUF,
+            G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS
+        );
+
     g_object_class_install_properties(object_class, N_PROPERTIES, properties);
 
     /* GtkScrollable: implementing it is what lets the widget simply be dropped
@@ -2090,6 +2195,22 @@ servo_gtk_web_view_get_microphone_active(ServoGtkWebView *self)
     g_return_val_if_fail(SERVO_GTK_IS_WEB_VIEW(self), FALSE);
 
     return self->priv->microphone_active;
+}
+
+const gchar *
+servo_gtk_web_view_get_title(ServoGtkWebView *self)
+{
+    g_return_val_if_fail(SERVO_GTK_IS_WEB_VIEW(self), NULL);
+
+    return self->priv->title;
+}
+
+GdkPixbuf *
+servo_gtk_web_view_get_favicon(ServoGtkWebView *self)
+{
+    g_return_val_if_fail(SERVO_GTK_IS_WEB_VIEW(self), NULL);
+
+    return self->priv->favicon;
 }
 
 const gchar *

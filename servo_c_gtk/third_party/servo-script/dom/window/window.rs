@@ -844,6 +844,9 @@ impl Window {
         no_gc: &NoGC,
         response: RasterizationCompleteResponse,
     ) {
+        // LOCAL PATCH (servo_c_gtk): a vector favicon may be waiting for this.
+        self.Document().favicon_rasterization_complete(response.image_id);
+
         let mut images = self.pending_images_for_rasterization.borrow_mut();
         let nodes = images.entry((response.image_id, response.requested_size));
         let nodes = match nodes {

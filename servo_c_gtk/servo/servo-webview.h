@@ -323,6 +323,31 @@ void servo_webview_set_tooltip_callback(ServoWebViewHandle  *webview,
                                         void                *user_data);
 
 /*
+ * Page title. `title` (UTF-8, valid only for the call) is the new title of
+ * the page, or NULL when it has none.
+ */
+typedef void (*ServoTitleChangedCallback)(const char *title, void *user_data);
+
+void servo_webview_set_title_changed_callback(ServoWebViewHandle       *webview,
+                                              ServoTitleChangedCallback callback,
+                                              void                     *user_data);
+
+/*
+ * Favicon. `pixels` is `width` x `height` RGBA, 8 bits per channel, not
+ * premultiplied, rows `width * 4` bytes apart, valid only for the call. NULL
+ * (with a size of 0) means the page has no favicon, e.g. while a new page
+ * loads.
+ */
+typedef void (*ServoFaviconChangedCallback)(const uint8_t *pixels,
+                                            uint32_t       width,
+                                            uint32_t       height,
+                                            void          *user_data);
+
+void servo_webview_set_favicon_changed_callback(ServoWebViewHandle         *webview,
+                                                ServoFaviconChangedCallback callback,
+                                                void                       *user_data);
+
+/*
  * Permission prompts. A page feature that needs consent -- the microphone or
  * camera for getUserMedia(), geolocation, notifications -- asks through an
  * opaque ServoPermissionRequest. The host owns it until it calls exactly one

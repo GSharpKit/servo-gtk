@@ -163,6 +163,22 @@ servo_webview_set_tooltip_callback(ServoWebViewHandle  *webview,
 }
 
 void
+servo_webview_set_title_changed_callback(ServoWebViewHandle       *webview,
+                                         ServoTitleChangedCallback callback,
+                                         void                     *user_data)
+{
+    (void) webview; (void) callback; (void) user_data;
+}
+
+void
+servo_webview_set_favicon_changed_callback(ServoWebViewHandle         *webview,
+                                           ServoFaviconChangedCallback callback,
+                                           void                       *user_data)
+{
+    (void) webview; (void) callback; (void) user_data;
+}
+
+void
 servo_webview_set_file_picker_callback(ServoWebViewHandle     *webview,
                                        ServoFilePickerCallback callback,
                                        void                   *user_data)
