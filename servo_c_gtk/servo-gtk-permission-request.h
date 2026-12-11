@@ -42,6 +42,62 @@ typedef enum {
 #define SERVO_GTK_TYPE_PERMISSION (servo_gtk_permission_get_type ())
 GType servo_gtk_permission_get_type (void) G_GNUC_CONST;
 
+/**
+ * ServoGtkPermissionPolicy:
+ * @SERVO_GTK_PERMISSION_POLICY_ASK: ask the user, as without a policy
+ * @SERVO_GTK_PERMISSION_POLICY_ALLOW: grant without asking
+ * @SERVO_GTK_PERMISSION_POLICY_DENY: refuse without asking
+ *
+ * How the default permission dialog answers, see
+ * servo_gtk_permission_set_policy().
+ */
+typedef enum {
+    SERVO_GTK_PERMISSION_POLICY_ASK   = 0,
+    SERVO_GTK_PERMISSION_POLICY_ALLOW = 1,
+    SERVO_GTK_PERMISSION_POLICY_DENY  = 2
+} ServoGtkPermissionPolicy;
+
+#define SERVO_GTK_TYPE_PERMISSION_POLICY (servo_gtk_permission_policy_get_type ())
+GType servo_gtk_permission_policy_get_type (void) G_GNUC_CONST;
+
+/**
+ * servo_gtk_permission_set_policy:
+ * @permission: the permission
+ * @uri: (nullable): a page of the site, e.g. `https://example.com/`, for that
+ *   site's scheme, host and port; or %NULL for every site
+ * @policy: how to answer, or %SERVO_GTK_PERMISSION_POLICY_ASK to drop the
+ *   policy set before for @permission and @uri
+ *
+ * Answers requests for @permission without the default dialog, e.g.
+ * `servo_gtk_permission_set_policy (SERVO_GTK_PERMISSION_MICROPHONE,
+ * "https://example.com/", SERVO_GTK_PERMISSION_POLICY_ALLOW)` lets that site
+ * record without a question. It applies to every web view in the process,
+ * from the next request on, and is not saved: set it again after a restart.
+ *
+ * It is the default answer: a #ServoGtkWebView::permission-request handler
+ * that answers a request still comes first. A policy for the site wins over
+ * what the user asked the dialog to keep ("Don't ask again for this site"),
+ * which wins over a policy for every site.
+ *
+ * Call it from the main thread.
+ *
+ * Returns: %TRUE; %FALSE if @uri has no host
+ */
+gboolean servo_gtk_permission_set_policy (ServoGtkPermission       permission,
+                                          const gchar             *uri,
+                                          ServoGtkPermissionPolicy policy);
+
+/**
+ * servo_gtk_permission_get_policy:
+ * @permission: the permission
+ * @uri: (nullable): a page of the site, or %NULL for every site
+ *
+ * Returns: the policy servo_gtk_permission_set_policy() set for exactly
+ *   @permission and @uri; %SERVO_GTK_PERMISSION_POLICY_ASK if none
+ */
+ServoGtkPermissionPolicy servo_gtk_permission_get_policy (ServoGtkPermission permission,
+                                                          const gchar       *uri);
+
 #define SERVO_GTK_TYPE_PERMISSION_REQUEST (servo_gtk_permission_request_get_type ())
 
 /**

@@ -263,27 +263,164 @@ servo_gtk_permission_request_prompt_key(ServoGtkPermissionRequest *request)
     return key;
 }
 
-/* "<permission nick> <scheme>://<host>:<port>" for the decisions file, or NULL
- * when the request has no host or the key could not be stored safely. */
+/*
+ * "<permission nick> <scheme>://<host>:<port>", the key of the decisions file
+ * and the policies; "<permission nick> *" for every site when `uri` is NULL.
+ * NULL when the URI has no host or the key could not be stored safely.
+ */
 static gchar *
-servo_gtk_permission_request_decision_key(ServoGtkPermissionRequest *request)
+servo_gtk_permission_decision_key(ServoGtkPermission permission, const gchar *uri)
 {
     GEnumClass *klass = g_type_class_ref(SERVO_GTK_TYPE_PERMISSION);
-    GEnumValue *value = g_enum_get_value(klass, (gint) request->permission);
-    GUri       *uri = request->uri != NULL ? g_uri_parse(request->uri, G_URI_FLAGS_NONE, NULL) : NULL;
+    GEnumValue *value = g_enum_get_value(klass, (gint) permission);
+    GUri       *parsed = NULL;
     gchar      *key = NULL;
 
-    if (value != NULL && uri != NULL && g_uri_get_host(uri) != NULL && *g_uri_get_host(uri) != '\0') {
-        key = g_strdup_printf("%s %s://%s:%d", value->value_nick, g_uri_get_scheme(uri),
-                              g_uri_get_host(uri), g_uri_get_port(uri));
+    if (value == NULL) {
+        /* Not a permission: no key. */
+    } else if (uri == NULL) {
+        key = g_strdup_printf("%s *", value->value_nick);
+    } else if ((parsed = g_uri_parse(uri, G_URI_FLAGS_NONE, NULL)) != NULL &&
+               g_uri_get_host(parsed) != NULL && *g_uri_get_host(parsed) != '\0') {
+        key = g_strdup_printf("%s %s://%s:%d", value->value_nick, g_uri_get_scheme(parsed),
+                              g_uri_get_host(parsed), g_uri_get_port(parsed));
         /* GKeyFile keys cannot hold these; such a site is simply not kept. */
         if (strpbrk(key, "=[]\n\r") != NULL) {
             g_clear_pointer(&key, g_free);
         }
     }
-    g_clear_pointer(&uri, g_uri_unref);
+    g_clear_pointer(&parsed, g_uri_unref);
     g_type_class_unref(klass);
     return key;
+}
+
+static gchar *
+servo_gtk_permission_request_decision_key(ServoGtkPermissionRequest *request)
+{
+    return request->uri != NULL
+               ? servo_gtk_permission_decision_key(request->permission, request->uri)
+               : NULL;
+}
+
+/*
+ * What the application set with servo_gtk_permission_set_policy(): decision
+ * key to ServoGtkPermissionPolicy (ALLOW or DENY; ASK is not stored). Not
+ * saved. Main thread only.
+ */
+static GHashTable *servo_gtk_permission_policies;
+
+GType
+servo_gtk_permission_policy_get_type(void)
+{
+    static gsize type = 0;
+
+    if (g_once_init_enter(&type)) {
+        static const GEnumValue values[] = {
+            { SERVO_GTK_PERMISSION_POLICY_ASK, "SERVO_GTK_PERMISSION_POLICY_ASK", "ask" },
+            { SERVO_GTK_PERMISSION_POLICY_ALLOW, "SERVO_GTK_PERMISSION_POLICY_ALLOW", "allow" },
+            { SERVO_GTK_PERMISSION_POLICY_DENY, "SERVO_GTK_PERMISSION_POLICY_DENY", "deny" },
+            { 0, NULL, NULL }
+        };
+
+        g_once_init_leave(&type, g_enum_register_static("ServoGtkPermissionPolicy", values));
+    }
+
+    return type;
+}
+
+gboolean
+servo_gtk_permission_set_policy(ServoGtkPermission       permission,
+                                const gchar             *uri,
+                                ServoGtkPermissionPolicy policy)
+{
+    gchar *key;
+
+    g_return_val_if_fail(policy == SERVO_GTK_PERMISSION_POLICY_ASK ||
+                             policy == SERVO_GTK_PERMISSION_POLICY_ALLOW ||
+                             policy == SERVO_GTK_PERMISSION_POLICY_DENY,
+                         FALSE);
+
+    key = servo_gtk_permission_decision_key(permission, uri);
+    if (key == NULL) {
+        return FALSE;
+    }
+    if (policy == SERVO_GTK_PERMISSION_POLICY_ASK) {
+        if (servo_gtk_permission_policies != NULL) {
+            g_hash_table_remove(servo_gtk_permission_policies, key);
+        }
+        g_free(key);
+        return TRUE;
+    }
+    if (servo_gtk_permission_policies == NULL) {
+        servo_gtk_permission_policies = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    g_hash_table_insert(servo_gtk_permission_policies, key, GINT_TO_POINTER(policy));
+    return TRUE;
+}
+
+static ServoGtkPermissionPolicy
+servo_gtk_permission_policy_lookup(const gchar *key)
+{
+    if (key == NULL || servo_gtk_permission_policies == NULL) {
+        return SERVO_GTK_PERMISSION_POLICY_ASK;
+    }
+    return (ServoGtkPermissionPolicy) GPOINTER_TO_INT(
+        g_hash_table_lookup(servo_gtk_permission_policies, key));
+}
+
+ServoGtkPermissionPolicy
+servo_gtk_permission_get_policy(ServoGtkPermission permission, const gchar *uri)
+{
+    gchar                   *key = servo_gtk_permission_decision_key(permission, uri);
+    ServoGtkPermissionPolicy policy = servo_gtk_permission_policy_lookup(key);
+
+    g_free(key);
+    return policy;
+}
+
+/*
+ * How `request` is answered without a dialog: the application's policy for
+ * the site, else the user's "Don't ask again" for it, else the application's
+ * policy for every site.
+ */
+static ServoGtkPermissionPolicy
+servo_gtk_permission_request_preset(ServoGtkPermissionRequest *request)
+{
+    gchar                   *key = servo_gtk_permission_request_decision_key(request);
+    ServoGtkPermissionPolicy policy = servo_gtk_permission_policy_lookup(key);
+
+    if (policy == SERVO_GTK_PERMISSION_POLICY_ASK && key != NULL &&
+        servo_gtk_permission_decisions != NULL &&
+        g_key_file_has_key(servo_gtk_permission_decisions, DECISIONS_GROUP, key, NULL)) {
+        policy = g_key_file_get_boolean(servo_gtk_permission_decisions, DECISIONS_GROUP, key, NULL)
+                     ? SERVO_GTK_PERMISSION_POLICY_ALLOW
+                     : SERVO_GTK_PERMISSION_POLICY_DENY;
+    }
+    g_free(key);
+    if (policy == SERVO_GTK_PERMISSION_POLICY_ASK) {
+        key = servo_gtk_permission_decision_key(request->permission, NULL);
+        policy = servo_gtk_permission_policy_lookup(key);
+        g_free(key);
+    }
+    return policy;
+}
+
+gboolean
+servo_gtk_permission_request_answer_preset(ServoGtkPermissionRequest *request)
+{
+    g_return_val_if_fail(SERVO_GTK_IS_PERMISSION_REQUEST(request), TRUE);
+
+    switch (servo_gtk_permission_request_preset(request)) {
+    case SERVO_GTK_PERMISSION_POLICY_ALLOW:
+        servo_gtk_permission_request_allow(request);
+        return TRUE;
+    case SERVO_GTK_PERMISSION_POLICY_DENY:
+        servo_gtk_permission_request_deny(request);
+        return TRUE;
+    case SERVO_GTK_PERMISSION_POLICY_ASK:
+    default:
+        return FALSE;
+    }
 }
 
 gboolean
@@ -296,23 +433,6 @@ servo_gtk_permission_request_begin_prompt(ServoGtkPermissionRequest *request,
     g_return_val_if_fail(SERVO_GTK_IS_PERMISSION_REQUEST(request), FALSE);
     g_return_val_if_fail(prompts != NULL, FALSE);
     g_return_val_if_fail(request->prompts == NULL, TRUE);
-
-    /* Answered for good before ("Don't ask again"). */
-    key = servo_gtk_permission_request_decision_key(request);
-    if (key != NULL && servo_gtk_permission_decisions != NULL &&
-        g_key_file_has_key(servo_gtk_permission_decisions, DECISIONS_GROUP, key, NULL)) {
-        gboolean allow = g_key_file_get_boolean(servo_gtk_permission_decisions,
-                                                DECISIONS_GROUP, key, NULL);
-
-        g_free(key);
-        if (allow) {
-            servo_gtk_permission_request_allow(request);
-        } else {
-            servo_gtk_permission_request_deny(request);
-        }
-        return FALSE;
-    }
-    g_free(key);
 
     key = servo_gtk_permission_request_prompt_key(request);
     if (key == NULL) {

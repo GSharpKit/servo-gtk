@@ -32,9 +32,13 @@ ServoGtkPermissionPrompts *servo_gtk_permission_prompts_new   (void);
  * request. */
 void                       servo_gtk_permission_prompts_close (ServoGtkPermissionPrompts *prompts);
 
+/* Answer `request` as servo_gtk_permission_set_policy() or "Don't ask again"
+ * say, if they do: TRUE then, FALSE if it needs the user. */
+gboolean servo_gtk_permission_request_answer_preset (ServoGtkPermissionRequest *request);
+
 /* TRUE if `request` needs a dialog; then answer it with
  * servo_gtk_permission_request_finish_prompt(). FALSE if it was allowed
- * already, or waits for the dialog that is open. */
+ * already in this web view, or waits for the dialog that is open. */
 gboolean servo_gtk_permission_request_begin_prompt  (ServoGtkPermissionRequest *request,
                                                      ServoGtkPermissionPrompts *prompts);
 /* The dialog for `request` was answered: answer it, and the requests that

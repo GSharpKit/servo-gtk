@@ -890,7 +890,8 @@ servo_gtk_web_view_on_permission_response(GtkDialog *dialog, gint response, gpoi
 
 /*
  * The default answer when no ::permission-request handler took the request:
- * ask the user about the microphone and camera, deny everything else.
+ * what servo_gtk_permission_set_policy() or "Don't ask again" say, else ask
+ * the user about the microphone and camera and deny everything else.
  */
 static void
 servo_gtk_web_view_ask_permission(ServoGtkWebView *self, ServoGtkPermissionRequest *request)
@@ -902,6 +903,10 @@ servo_gtk_web_view_ask_permission(ServoGtkWebView *self, ServoGtkPermissionReque
     GtkWidget   *remember;
     gchar       *origin;
 
+    /* The application's policy, or the user's "Don't ask again". */
+    if (servo_gtk_permission_request_answer_preset(request)) {
+        return;
+    }
     if (purpose == NULL) {
         servo_gtk_permission_request_deny(request);
         return;
@@ -2183,9 +2188,11 @@ servo_gtk_web_view_class_init(ServoGtkWebViewClass *klass)
      * come later -- after a dialog of your own -- if you keep a reference to
      * @request until then; a request dropped unanswered is denied.
      *
-     * If no handler returns %TRUE, the web view asks the user about the
-     * microphone and camera with a dialog of its own and denies everything
-     * else. Its "Don't ask again for this site" keeps the answer, Allow or
+     * If no handler returns %TRUE, the web view answers as
+     * servo_gtk_permission_set_policy() says -- use it to skip the question,
+     * e.g. for the microphone on a site you trust -- or else asks the user
+     * about the microphone and camera with a dialog of its own and denies
+     * everything else. Its "Don't ask again for this site" keeps the answer, Allow or
      * Block, for that permission and site in every web view (see
      * servo_gtk_init() for where it is saved); handlers that answer
      * themselves are not affected by it.
