@@ -312,8 +312,9 @@ void servo_file_picker_dismiss(ServoFilePicker *picker);
 
 /*
  * Tooltips. `text` (UTF-8, valid only for the call) is the tooltip to show at
- * the pointer; NULL withdraws it. Servo 0.9.0 sends the `alt` text of the
- * image under the pointer. With no callback tooltips are not shown.
+ * the pointer; NULL withdraws it: the `title` of the element under the
+ * pointer (or its nearest ancestor with one), else an image's `alt` text.
+ * With no callback tooltips are not shown.
  */
 typedef void (*ServoTooltipCallback)(const char *text, void *user_data);
 

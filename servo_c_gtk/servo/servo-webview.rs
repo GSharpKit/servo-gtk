@@ -169,8 +169,9 @@ pub type ServoContextMenuCallback = extern "C" fn(
 pub type ServoContextMenuHiddenCallback = extern "C" fn(user_data: *mut c_void);
 
 /// Called when the page shows a tooltip (`text`, NUL-terminated UTF-8, valid
-/// only for the call) or withdraws it (`text` is NULL). Servo 0.9.0 sends the
-/// `alt` text of the image under the pointer.
+/// only for the call) or withdraws it (`text` is NULL): the `title` of the
+/// element under the pointer (or its nearest ancestor with one), else an
+/// image's `alt` text.
 pub type ServoTooltipCallback = extern "C" fn(text: *const c_char, user_data: *mut c_void);
 
 /// Called when the page asks for a permission (microphone, camera,
