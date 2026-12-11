@@ -354,6 +354,9 @@ typedef void (*ServoGtkPrintResultCallback) (
  * g_get_user_data_dir().
  * The HTTP cache is kept there as well, in `http_cache.sqlite3` (at most
  * 100 MB), written when Servo shuts down.
+ * Permission answers the user asked the default dialog to keep ("Don't ask
+ * again for this site") are saved in `permissions.ini`; delete it to be asked
+ * again. Without @data_dir they last until the process exits.
  *
  * Calls are counted and each needs its own servo_gtk_release(). Only the
  * first sets the data directory; @data_dir is ignored by later ones.

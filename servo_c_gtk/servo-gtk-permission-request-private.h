@@ -21,7 +21,8 @@ ServoGtkPermissionRequest *servo_gtk_permission_request_new_for_engine (ServoPer
  * answer, or asks again after a reload, would get a second dialog. Here,
  * requests for the same permission and origin wait for the one dialog that
  * is open, and an Allow holds for the web view's lifetime. Block is not
- * remembered: the next request asks again.
+ * remembered: the next request asks again -- unless the user ticked "Don't
+ * ask again", see servo_gtk_permission_request_finish_prompt().
  */
 typedef struct _ServoGtkPermissionPrompts ServoGtkPermissionPrompts;
 
@@ -37,9 +38,16 @@ void                       servo_gtk_permission_prompts_close (ServoGtkPermissio
 gboolean servo_gtk_permission_request_begin_prompt  (ServoGtkPermissionRequest *request,
                                                      ServoGtkPermissionPrompts *prompts);
 /* The dialog for `request` was answered: answer it, and the requests that
- * waited for it. */
+ * waited for it. With `remember` ("Don't ask again for this site") the answer,
+ * Allow or Block, also holds for later requests of this permission from this
+ * site, in every web view -- across restarts with a data directory. */
 void     servo_gtk_permission_request_finish_prompt (ServoGtkPermissionRequest *request,
-                                                     gboolean                   allow);
+                                                     gboolean                   allow,
+                                                     gboolean                   remember);
+
+/* servo_gtk_init() got `data_dir`: read the remembered answers from, and save
+ * them to, DECISIONS_FILE there. */
+void     servo_gtk_permission_decisions_load        (const gchar *data_dir);
 
 G_END_DECLS
 

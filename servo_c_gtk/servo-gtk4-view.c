@@ -878,21 +878,128 @@ servo_gtk_web_view_origin_label(const gchar *uri)
     return label != NULL ? label : g_strdup(uri != NULL ? uri : "This page");
 }
 
-#if GTK_CHECK_VERSION(4, 10, 0)
-/* The user answered the default permission dialog; Block unless Allow. */
-static void
-servo_gtk_web_view_on_permission_chosen(GObject      *source,
-                                        GAsyncResult *result,
-                                        gpointer      user_data)
-{
-    ServoGtkPermissionRequest *request = user_data;
-    int                        button;
+/*
+ * The default permission dialog. GtkAlertDialog has room for buttons only, so
+ * this is a small window of its own: the question, "Don't ask again for this
+ * site", Block and Allow. Its state lives on the window; destroying the window
+ * any other way than through Allow or Block (Escape, the close button, the
+ * parent going away) is a Block that is not remembered.
+ */
+typedef struct {
+    ServoGtkPermissionRequest *request;
+    GtkWidget                 *remember;
+    gboolean                   answered;
+} ServoGtkPermissionDialog;
 
-    button = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, NULL);
-    servo_gtk_permission_request_finish_prompt(request, button == 1);
-    g_object_unref(request);
+static void
+servo_gtk_permission_dialog_free(gpointer data)
+{
+    ServoGtkPermissionDialog *dialog = data;
+
+    if (!dialog->answered) {
+        servo_gtk_permission_request_finish_prompt(dialog->request, FALSE, FALSE);
+    }
+    g_object_unref(dialog->request);
+    g_free(dialog);
 }
-#endif
+
+/* Allow or Block was clicked. */
+static void
+servo_gtk_permission_dialog_on_button(GtkButton *button, gpointer user_data)
+{
+    GtkWindow                *window = GTK_WINDOW(user_data);
+    ServoGtkPermissionDialog *dialog = g_object_get_data(G_OBJECT(window), "servo-gtk-permission");
+    gboolean                  allow = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button),
+                                                                        "servo-gtk-allow"));
+
+    if (dialog != NULL && !dialog->answered) {
+        dialog->answered = TRUE;
+        servo_gtk_permission_request_finish_prompt(
+            dialog->request, allow,
+            gtk_check_button_get_active(GTK_CHECK_BUTTON(dialog->remember)));
+    }
+    gtk_window_destroy(window);
+}
+
+static GtkWidget *
+servo_gtk_permission_dialog_button(GtkWidget *window, const gchar *label, gboolean allow)
+{
+    GtkWidget *button = gtk_button_new_with_mnemonic(label);
+
+    gtk_widget_set_hexpand(button, TRUE);
+    g_object_set_data(G_OBJECT(button), "servo-gtk-allow", GINT_TO_POINTER(allow));
+    g_signal_connect(button, "clicked", G_CALLBACK(servo_gtk_permission_dialog_on_button), window);
+    return button;
+}
+
+/* Show the dialog for `request`, transient for `parent` when there is one. */
+static void
+servo_gtk_permission_dialog_show(GtkWindow                 *parent,
+                                 ServoGtkPermissionRequest *request,
+                                 const gchar               *question)
+{
+    ServoGtkPermissionDialog *dialog = g_new0(ServoGtkPermissionDialog, 1);
+    GtkWidget                *window = gtk_window_new();
+    GtkWidget                *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    GtkWidget                *heading = gtk_label_new(question);
+    GtkWidget                *detail = gtk_label_new("Only allow this for sites you trust.");
+    GtkWidget                *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget                *block;
+    GtkEventController       *shortcuts = gtk_shortcut_controller_new();
+    PangoAttrList            *bold = pango_attr_list_new();
+
+    dialog->request = g_object_ref(request);
+    dialog->remember = gtk_check_button_new_with_mnemonic("_Don't ask again for this site");
+    g_object_set_data_full(G_OBJECT(window), "servo-gtk-permission", dialog,
+                           servo_gtk_permission_dialog_free);
+
+    gtk_window_set_title(GTK_WINDOW(window), "Permission");
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    gtk_window_set_resizable(GTK_WINDOW(window), FALSE);
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(window), TRUE);
+    if (parent != NULL) {
+        gtk_window_set_transient_for(GTK_WINDOW(window), parent);
+    }
+
+    pango_attr_list_insert(bold, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+    pango_attr_list_insert(bold, pango_attr_scale_new(1.2));
+    gtk_label_set_attributes(GTK_LABEL(heading), bold);
+    pango_attr_list_unref(bold);
+    gtk_label_set_wrap(GTK_LABEL(heading), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(heading), 40);
+    gtk_label_set_justify(GTK_LABEL(heading), GTK_JUSTIFY_CENTER);
+    gtk_label_set_wrap(GTK_LABEL(detail), TRUE);
+
+    gtk_widget_set_margin_top(box, 24);
+    gtk_widget_set_margin_bottom(box, 24);
+    gtk_widget_set_margin_start(box, 24);
+    gtk_widget_set_margin_end(box, 24);
+    gtk_widget_set_halign(dialog->remember, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_top(buttons, 12);
+    gtk_box_set_homogeneous(GTK_BOX(buttons), TRUE);
+
+    block = servo_gtk_permission_dialog_button(window, "_Block", FALSE);
+    gtk_box_append(GTK_BOX(buttons), block);
+    gtk_box_append(GTK_BOX(buttons), servo_gtk_permission_dialog_button(window, "_Allow", TRUE));
+
+    gtk_box_append(GTK_BOX(box), heading);
+    gtk_box_append(GTK_BOX(box), detail);
+    gtk_box_append(GTK_BOX(box), dialog->remember);
+    gtk_box_append(GTK_BOX(box), buttons);
+    gtk_window_set_child(GTK_WINDOW(window), box);
+
+    /* Escape closes it, which blocks. */
+    gtk_shortcut_controller_add_shortcut(
+        GTK_SHORTCUT_CONTROLLER(shortcuts),
+        gtk_shortcut_new(gtk_keyval_trigger_new(GDK_KEY_Escape, 0),
+                         gtk_named_action_new("window.close")));
+    gtk_widget_add_controller(window, shortcuts);
+
+    /* Block is the safe default for Enter. */
+    gtk_window_set_default_widget(GTK_WINDOW(window), block);
+    gtk_window_set_focus(GTK_WINDOW(window), block);
+    gtk_window_present(GTK_WINDOW(window));
+}
 
 /*
  * The default answer when no ::permission-request handler took the request:
@@ -909,33 +1016,21 @@ servo_gtk_web_view_ask_permission(ServoGtkWebView *self, ServoGtkPermissionReque
         return;
     }
 
-    /* Allowed before, or the same question is already open. */
+    /* Answered before, or the same question is already open. */
     if (!servo_gtk_permission_request_begin_prompt(request, self->priv->permission_prompts)) {
         return;
     }
 
-#if GTK_CHECK_VERSION(4, 10, 0)
     {
-        static const char *const buttons[] = { "Block", "Allow", NULL };
-        gchar          *origin = servo_gtk_web_view_origin_label(
-            servo_gtk_permission_request_get_uri(request));
-        GtkAlertDialog *dialog = gtk_alert_dialog_new("%s wants to %s", origin, purpose);
-        GtkRoot        *root = gtk_widget_get_root(GTK_WIDGET(self));
+        gchar   *origin = servo_gtk_web_view_origin_label(servo_gtk_permission_request_get_uri(request));
+        gchar   *question = g_strdup_printf("%s wants to %s", origin, purpose);
+        GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(self));
 
-        gtk_alert_dialog_set_detail(dialog, "Only allow this for sites you trust.");
-        gtk_alert_dialog_set_buttons(dialog, buttons);
-        gtk_alert_dialog_set_cancel_button(dialog, 0);
-        gtk_alert_dialog_set_default_button(dialog, 0);
-        gtk_alert_dialog_choose(dialog, GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : NULL, NULL,
-                                servo_gtk_web_view_on_permission_chosen, g_object_ref(request));
-        g_object_unref(dialog);
+        servo_gtk_permission_dialog_show(GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : NULL, request,
+                                         question);
+        g_free(question);
         g_free(origin);
     }
-#else
-    /* GtkAlertDialog needs GTK 4.10; without a dialog, fail closed. */
-    g_warning("Servo: permission prompts need GTK 4.10 or newer; denied.");
-    servo_gtk_permission_request_finish_prompt(request, FALSE);
-#endif
 }
 
 /*
@@ -1241,6 +1336,12 @@ servo_gtk_web_view_get_property(GObject    *object,
     case PROP_FAVICON:
         g_value_set_object(value, self->priv->favicon);
         break;
+    case PROP_CAN_GO_BACK:
+        g_value_set_boolean(value, self->priv->can_go_back);
+        break;
+    case PROP_CAN_GO_FORWARD:
+        g_value_set_boolean(value, self->priv->can_go_forward);
+        break;
 
     case PROP_HADJUSTMENT:
         g_value_set_object(value, self->priv->hadjustment);
@@ -1256,12 +1357,6 @@ servo_gtk_web_view_get_property(GObject    *object,
 
     case PROP_VSCROLL_POLICY:
         g_value_set_enum(value, self->priv->vscroll_policy);
-        break;
-    case PROP_CAN_GO_BACK:
-        g_value_set_boolean(value, self->priv->can_go_back);
-        break;
-    case PROP_CAN_GO_FORWARD:
-        g_value_set_boolean(value, self->priv->can_go_forward);
         break;
 
     default:
@@ -2243,7 +2338,10 @@ servo_gtk_web_view_class_init(ServoGtkWebViewClass *klass)
      *
      * If no handler returns %TRUE, the web view asks the user about the
      * microphone and camera with a dialog of its own and denies everything
-     * else.
+     * else. Its "Don't ask again for this site" keeps the answer, Allow or
+     * Block, for that permission and site in every web view (see
+     * servo_gtk_init() for where it is saved); handlers that answer
+     * themselves are not affected by it.
      *
      * Returns: %TRUE if the request was handled
      */
@@ -2357,22 +2455,6 @@ servo_gtk_web_view_get_microphone_active(ServoGtkWebView *self)
     return self->priv->microphone_active;
 }
 
-const gchar *
-servo_gtk_web_view_get_title(ServoGtkWebView *self)
-{
-    g_return_val_if_fail(SERVO_GTK_IS_WEB_VIEW(self), NULL);
-
-    return self->priv->title;
-}
-
-GdkTexture *
-servo_gtk_web_view_get_favicon(ServoGtkWebView *self)
-{
-    g_return_val_if_fail(SERVO_GTK_IS_WEB_VIEW(self), NULL);
-
-    return self->priv->favicon;
-}
-
 gboolean
 servo_gtk_web_view_can_go_back(ServoGtkWebView *self)
 {
@@ -2417,6 +2499,22 @@ servo_gtk_web_view_reload(ServoGtkWebView *self)
     if (self->servo != NULL) {
         servo_webview_reload(self->servo);
     }
+}
+
+const gchar *
+servo_gtk_web_view_get_title(ServoGtkWebView *self)
+{
+    g_return_val_if_fail(SERVO_GTK_IS_WEB_VIEW(self), NULL);
+
+    return self->priv->title;
+}
+
+GdkTexture *
+servo_gtk_web_view_get_favicon(ServoGtkWebView *self)
+{
+    g_return_val_if_fail(SERVO_GTK_IS_WEB_VIEW(self), NULL);
+
+    return self->priv->favicon;
 }
 
 const gchar *
@@ -2746,6 +2844,7 @@ servo_gtk_init(const gchar *data_dir)
         if (!ok) {
             return FALSE;
         }
+        servo_gtk_permission_decisions_load(data_dir);
     }
 
     if (!servo_webview_hold_engine()) {

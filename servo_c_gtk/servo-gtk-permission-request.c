@@ -1,3 +1,5 @@
+#include <string.h>
+
 #include "servo-gtk-permission-request.h"
 #include "servo-gtk-permission-request-private.h"
 
@@ -24,6 +26,72 @@ struct _ServoGtkPermissionPrompts {
 };
 
 G_DEFINE_FINAL_TYPE(ServoGtkPermissionRequest, servo_gtk_permission_request, G_TYPE_OBJECT)
+
+/*
+ * Answers the user asked to keep ("Don't ask again for this site"), for every
+ * web view in the process: key "<permission nick> <scheme>://<host>:<port>"
+ * in group DECISIONS_GROUP, TRUE for Allow and FALSE for Block. Saved to
+ * `decisions_path` when servo_gtk_init() was given a data directory, kept in
+ * memory only otherwise. Main thread only, like the dialogs that fill it.
+ */
+#define DECISIONS_GROUP "decisions"
+#define DECISIONS_FILE  "permissions.ini"
+
+static GKeyFile *servo_gtk_permission_decisions;
+static gchar    *servo_gtk_permission_decisions_path;
+
+static GKeyFile *
+servo_gtk_permission_decisions_get(void)
+{
+    if (servo_gtk_permission_decisions == NULL) {
+        servo_gtk_permission_decisions = g_key_file_new();
+    }
+    return servo_gtk_permission_decisions;
+}
+
+void
+servo_gtk_permission_decisions_load(const gchar *data_dir)
+{
+    GError *error = NULL;
+
+    g_return_if_fail(data_dir != NULL);
+
+    g_free(servo_gtk_permission_decisions_path);
+    servo_gtk_permission_decisions_path = g_build_filename(data_dir, DECISIONS_FILE, NULL);
+    if (!g_key_file_load_from_file(servo_gtk_permission_decisions_get(),
+                                   servo_gtk_permission_decisions_path, G_KEY_FILE_NONE, &error)) {
+        if (!g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+            g_warning("Servo: cannot read %s: %s", servo_gtk_permission_decisions_path,
+                      error->message);
+        }
+        g_clear_error(&error);
+    }
+}
+
+/* Write the decisions out, readable by the user only. */
+static void
+servo_gtk_permission_decisions_save(void)
+{
+    GError *error = NULL;
+    gchar  *dir;
+    gchar  *data;
+    gsize   length;
+
+    if (servo_gtk_permission_decisions_path == NULL) {
+        return;
+    }
+    dir = g_path_get_dirname(servo_gtk_permission_decisions_path);
+    g_mkdir_with_parents(dir, 0700);
+    g_free(dir);
+    data = g_key_file_to_data(servo_gtk_permission_decisions_get(), &length, NULL);
+    if (!g_file_set_contents_full(servo_gtk_permission_decisions_path, data, (gssize) length,
+                                  G_FILE_SET_CONTENTS_CONSISTENT, 0600, &error)) {
+        g_warning("Servo: cannot save %s: %s", servo_gtk_permission_decisions_path,
+                  error->message);
+        g_clear_error(&error);
+    }
+    g_free(data);
+}
 
 GType
 servo_gtk_permission_get_type(void)
@@ -62,7 +130,7 @@ servo_gtk_permission_request_finalize(GObject *object)
     /* Fail closed: unanswered means refused -- and so for the requests that
      * waited for its dialog. */
     if (self->prompts != NULL) {
-        servo_gtk_permission_request_finish_prompt(self, FALSE);
+        servo_gtk_permission_request_finish_prompt(self, FALSE, FALSE);
     }
     servo_gtk_permission_request_deny(self);
     g_clear_pointer(&self->uri, g_free);
@@ -195,6 +263,29 @@ servo_gtk_permission_request_prompt_key(ServoGtkPermissionRequest *request)
     return key;
 }
 
+/* "<permission nick> <scheme>://<host>:<port>" for the decisions file, or NULL
+ * when the request has no host or the key could not be stored safely. */
+static gchar *
+servo_gtk_permission_request_decision_key(ServoGtkPermissionRequest *request)
+{
+    GEnumClass *klass = g_type_class_ref(SERVO_GTK_TYPE_PERMISSION);
+    GEnumValue *value = g_enum_get_value(klass, (gint) request->permission);
+    GUri       *uri = request->uri != NULL ? g_uri_parse(request->uri, G_URI_FLAGS_NONE, NULL) : NULL;
+    gchar      *key = NULL;
+
+    if (value != NULL && uri != NULL && g_uri_get_host(uri) != NULL && *g_uri_get_host(uri) != '\0') {
+        key = g_strdup_printf("%s %s://%s:%d", value->value_nick, g_uri_get_scheme(uri),
+                              g_uri_get_host(uri), g_uri_get_port(uri));
+        /* GKeyFile keys cannot hold these; such a site is simply not kept. */
+        if (strpbrk(key, "=[]\n\r") != NULL) {
+            g_clear_pointer(&key, g_free);
+        }
+    }
+    g_clear_pointer(&uri, g_uri_unref);
+    g_type_class_unref(klass);
+    return key;
+}
+
 gboolean
 servo_gtk_permission_request_begin_prompt(ServoGtkPermissionRequest *request,
                                           ServoGtkPermissionPrompts *prompts)
@@ -205,6 +296,23 @@ servo_gtk_permission_request_begin_prompt(ServoGtkPermissionRequest *request,
     g_return_val_if_fail(SERVO_GTK_IS_PERMISSION_REQUEST(request), FALSE);
     g_return_val_if_fail(prompts != NULL, FALSE);
     g_return_val_if_fail(request->prompts == NULL, TRUE);
+
+    /* Answered for good before ("Don't ask again"). */
+    key = servo_gtk_permission_request_decision_key(request);
+    if (key != NULL && servo_gtk_permission_decisions != NULL &&
+        g_key_file_has_key(servo_gtk_permission_decisions, DECISIONS_GROUP, key, NULL)) {
+        gboolean allow = g_key_file_get_boolean(servo_gtk_permission_decisions,
+                                                DECISIONS_GROUP, key, NULL);
+
+        g_free(key);
+        if (allow) {
+            servo_gtk_permission_request_allow(request);
+        } else {
+            servo_gtk_permission_request_deny(request);
+        }
+        return FALSE;
+    }
+    g_free(key);
 
     key = servo_gtk_permission_request_prompt_key(request);
     if (key == NULL) {
@@ -227,7 +335,9 @@ servo_gtk_permission_request_begin_prompt(ServoGtkPermissionRequest *request,
 }
 
 void
-servo_gtk_permission_request_finish_prompt(ServoGtkPermissionRequest *request, gboolean allow)
+servo_gtk_permission_request_finish_prompt(ServoGtkPermissionRequest *request,
+                                           gboolean                   allow,
+                                           gboolean                   remember)
 {
     ServoGtkPermissionPrompts *prompts;
     gchar                     *key;
@@ -235,6 +345,17 @@ servo_gtk_permission_request_finish_prompt(ServoGtkPermissionRequest *request, g
     gpointer                   waiting = NULL;
 
     g_return_if_fail(SERVO_GTK_IS_PERMISSION_REQUEST(request));
+
+    if (remember) {
+        gchar *decision = servo_gtk_permission_request_decision_key(request);
+
+        if (decision != NULL) {
+            g_key_file_set_boolean(servo_gtk_permission_decisions_get(), DECISIONS_GROUP,
+                                   decision, allow);
+            servo_gtk_permission_decisions_save();
+            g_free(decision);
+        }
+    }
 
     prompts = g_steal_pointer(&request->prompts);
     key = prompts != NULL && prompts->pending != NULL
