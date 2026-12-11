@@ -49,6 +49,7 @@ typedef struct {
     ServoGtkWebView      *web_view;
     guint                 id;
     GtkWidget            *page;
+    GtkWidget            *tab_icon;
     GtkWidget            *tab_label;
     GtkWidget            *url_entry;
     GtkWidget            *print_button;
@@ -487,24 +488,42 @@ on_web_view_load_changed(ServoGtkWebView *web_view, ServoGtkLoadEvent load_event
 
 /* The web view navigated to a new URL: print it and reflect it in the tab. */
 
-/* The tab label: the page's title, with a microphone while the page uses
- * it -- the indicator a browser shows. */
+/* The tab: the page's favicon and title (its host until it has one), with a
+ * microphone while the page uses it -- the indicator a browser shows. */
 static void
 tab_update_label(DemoTab *tab, ServoGtkWebView *web_view)
 {
     const gchar *uri = servo_gtk_web_view_get_uri(web_view);
+    const gchar *page_title = servo_gtk_web_view_get_title(web_view);
+    GdkPixbuf   *favicon = servo_gtk_web_view_get_favicon(web_view);
     gchar       *title;
     gchar       *text;
+    gchar       *tooltip;
 
+    if (tab->tab_icon != NULL) {
+        /* GtkImage shows a pixbuf at its own size: scale it to a menu icon. */
+        GdkPixbuf *icon = favicon != NULL
+                              ? gdk_pixbuf_scale_simple(favicon, 16, 16, GDK_INTERP_BILINEAR)
+                              : NULL;
+
+        gtk_image_set_from_pixbuf(GTK_IMAGE(tab->tab_icon), icon);
+        gtk_widget_set_visible(tab->tab_icon, icon != NULL);
+        g_clear_object(&icon);
+    }
     if (tab->tab_label == NULL || uri == NULL) {
         return;
     }
-    title = tab_title_for_uri(uri);
+    title = (page_title != NULL && *page_title != '\0') ? g_strdup(page_title)
+                                                        : tab_title_for_uri(uri);
     text = servo_gtk_web_view_get_microphone_active(web_view)
                ? g_strconcat("\U0001F3A4 ", title, NULL)
                : g_strdup(title);
+    tooltip = (page_title != NULL && *page_title != '\0')
+                  ? g_strdup_printf("%s\n%s", page_title, uri)
+                  : g_strdup(uri);
     gtk_label_set_text(GTK_LABEL(tab->tab_label), text);
-    gtk_widget_set_tooltip_text(tab->tab_label, uri);
+    gtk_widget_set_tooltip_text(tab->tab_label, tooltip);
+    g_free(tooltip);
     g_free(text);
     g_free(title);
 }
@@ -540,6 +559,20 @@ on_web_view_microphone_active(GObject *object, GParamSpec *pspec, gpointer data)
     tab_update_label(tab, SERVO_GTK_WEB_VIEW(object));
 }
 
+/* The page's title or favicon changed: show it in the tab. */
+static void
+on_web_view_title_or_favicon(GObject *object, GParamSpec *pspec, gpointer data)
+{
+    DemoTab *tab = data;
+
+    if (g_strcmp0(g_param_spec_get_name(pspec), "title") == 0) {
+        const gchar *title = servo_gtk_web_view_get_title(SERVO_GTK_WEB_VIEW(object));
+
+        g_print("tab %u: title: %s\n", tab->id, title != NULL ? title : "(none)");
+    }
+    tab_update_label(tab, SERVO_GTK_WEB_VIEW(object));
+}
+
 /* ------------------------------------------------------------------------
  * Tabs
  *
@@ -562,6 +595,9 @@ demo_tab_free(gpointer data)
 
     /* The tab label belongs to the notebook, not to the page, and can outlive
      * the web view; its weak pointer must not write into a freed DemoTab. */
+    if (tab->tab_icon != NULL) {
+        g_object_remove_weak_pointer(G_OBJECT(tab->tab_icon), (gpointer *) &tab->tab_icon);
+    }
     if (tab->tab_label != NULL) {
         g_object_remove_weak_pointer(G_OBJECT(tab->tab_label), (gpointer *) &tab->tab_label);
     }
@@ -707,6 +743,10 @@ add_tab(DemoWindow *win, const gchar *uri)
     g_signal_connect(web_view, "uri-changed", G_CALLBACK(on_web_view_uri_changed), tab);
     g_signal_connect(web_view, "notify::microphone-active",
                      G_CALLBACK(on_web_view_microphone_active), tab);
+    g_signal_connect(web_view, "notify::title",
+                     G_CALLBACK(on_web_view_title_or_favicon), tab);
+    g_signal_connect(web_view, "notify::favicon",
+                     G_CALLBACK(on_web_view_title_or_favicon), tab);
     g_signal_connect(web_view, "load-changed", G_CALLBACK(on_web_view_load_changed), tab);
     g_signal_connect(web_view, "decide-navigation",
                      G_CALLBACK(on_web_view_decide_navigation), tab);
@@ -723,13 +763,23 @@ add_tab(DemoWindow *win, const gchar *uri)
     gtk_container_add(GTK_CONTAINER(scrolled), web_view);
     gtk_box_pack_start(GTK_BOX(page), scrolled, TRUE, TRUE, 0);
 
-    /* Tab label: the page's host, and a button that closes the tab. */
+    /* Tab label: the page's favicon and title (its host until the page
+     * has one), and a button that closes the tab. */
     tab_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+
+    tab->tab_icon = gtk_image_new();
+    /* Shown once the page has a favicon, not by show_all below. */
+    gtk_widget_set_no_show_all(tab->tab_icon, TRUE);
+    gtk_box_pack_start(GTK_BOX(tab_box), tab->tab_icon, FALSE, FALSE, 0);
+    g_object_add_weak_pointer(G_OBJECT(tab->tab_icon), (gpointer *) &tab->tab_icon);
 
     gchar *title = tab_title_for_uri(uri);
     tab_label = gtk_label_new(title);
     g_free(title);
     gtk_label_set_ellipsize(GTK_LABEL(tab_label), PANGO_ELLIPSIZE_END);
+    /* An ellipsized label asks only for the width of "...", and the
+     * notebook gives it no more: reserve room for the start of a title. */
+    gtk_label_set_width_chars(GTK_LABEL(tab_label), 16);
     gtk_label_set_max_width_chars(GTK_LABEL(tab_label), 24);
     gtk_widget_set_tooltip_text(tab_label, uri);
     gtk_box_pack_start(GTK_BOX(tab_box), tab_label, TRUE, TRUE, 0);
