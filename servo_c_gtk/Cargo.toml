@@ -146,6 +146,12 @@ windows-sys = { version = "0.60.2", features = [
 [build-dependencies]
 glib-build-tools = "0.22"
 prost-build = "0.13"
+# Not used directly: pins the filetime that mozjs_sys's build pulls in via
+# `tar`. filetime 0.2.30 calls std::fs::set_times on any rustc >= 1.99, but
+# 1.99 nightlies built before its stabilization still gate it (E0658
+# `fs_set_times`). Cargo.lock is regenerated on every build, so the pin
+# lives here. Drop it once the toolchain is past the stabilization.
+filetime = "=0.2.29"
 
 # ==========================================================================
 # Build profiles
