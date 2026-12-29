@@ -13,6 +13,7 @@
  * The choice is made per widget and falls back by itself: if the GL area
  * cannot be realized, or its context is unusable, the widget switches to the
  * drawing area. Set SERVO_GTK_RENDERER=cpu to skip the GL attempt.
+ * On Windows and macOS the CPU is the default; SERVO_GTK_RENDERER=gl tries GL.
  *
  * A GL web view is shut down when it is unrealized (its context goes away
  * with the GL area). Servo itself runs from servo_gtk_init() to

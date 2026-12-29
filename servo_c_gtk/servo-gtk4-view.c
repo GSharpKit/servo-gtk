@@ -1566,10 +1566,12 @@ servo_gtk_web_view_on_gl_unrealize(GtkWidget *area, gpointer user_data)
 /*
  * Whether to try the GL area. SERVO_GTK_RENDERER forces the choice when set:
  * "cpu" skips GL, "gl" demands it. With no override the default is host GL,
- * except on macOS: the GL stacks shipped with macOS GTK builds cannot drive
- * Servo's compositor (the frame comes back blank), so the CPU/swgl path is the
- * default there -- which is also this project's baseline (must work with no
- * GPU/GL). Set SERVO_GTK_RENDERER=gl to opt back in.
+ * except on macOS and Windows, where the CPU/swgl path is -- which is also this
+ * project's baseline (must work with no GPU/GL). The GL stacks shipped with
+ * macOS GTK builds cannot drive Servo's compositor (the frame comes back
+ * blank). On Windows, machines with a GL driver failed where those without one
+ * worked, and before Servo was asked for a web view, so the fallback for an
+ * unusable context never ran. Set SERVO_GTK_RENDERER=gl to opt back in.
  */
 static gboolean
 servo_gtk_web_view_wants_gl(void)
@@ -1583,7 +1585,7 @@ servo_gtk_web_view_wants_gl(void)
         return TRUE;
     }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(G_OS_WIN32)
     return FALSE;
 #else
     return TRUE;
